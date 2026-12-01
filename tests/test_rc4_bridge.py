@@ -56,6 +56,16 @@ class _Silent:
     def exception(self, *a, **k): pass
 
 
+class _Capture(_Silent):
+    """记录 warning（A6 的"超过重试上限记一条 warning"要能验证）。"""
+
+    def __init__(self):
+        self.warnings: list[str] = []
+
+    def warning(self, msg, *a, **k):
+        self.warnings.append(str(msg))
+
+
 class FakeForwarder:
     """记录"真的发出去"的文本/图片，以及 QQ 查询调用。"""
 
@@ -65,6 +75,7 @@ class FakeForwarder:
         self.replies: list[tuple[str, str]] = []
         self.reminds: list[tuple] = []
         self.reply_ok = True
+        self.image_ok = True          # 图片发送结果（查看图片重试用例要能切成失败）
 
     def send(self, target_type, target_id, message):
         self.sent.append(message)
@@ -76,7 +87,7 @@ class FakeForwarder:
 
     def send_image(self, target_type, target_id, image_b64, caption=""):
         self.images.append((target_type, str(target_id), image_b64, caption))
-        return True, ""
+        return self.image_ok, ("" if self.image_ok else "测试桩：图片发送失败")
 
     def reply_result(self, request_id, message):
         self.replies.append((request_id, message))
@@ -139,6 +150,12 @@ class FakeXtc:
         self.package = "com.xtc.watch"
         self.open_chat_calls: list[str] = []
         self.last_open_reason = ""
+        # B3 入口收敛 + A6 回执/初始化用例用到的可观测状态
+        self.messages: list[str] = []      # send_message 收到的文本
+        self.input_clean_calls = 0
+        self.learned = 0                   # learn_send_point 调用次数
+        self.send_ok = True
+        self.settled = 0
 
     def _chat_matches_contact(self, contact: str, root=None) -> bool:
         return self.contact == contact
@@ -147,6 +164,37 @@ class FakeXtc:
         self.open_chat_calls.append(contact)
         self.last_open_reason = "测试桩：本轮不真正导航"
         return False
+
+    def dismiss_blockers(self) -> bool:
+        return False
+
+    def settle(self) -> bool:
+        self.settled += 1
+        return False
+
+    def launch(self) -> bool:
+        return True
+
+    def login_state(self, force: bool = False) -> str:
+        return "logged_in"
+
+    def _dump_with_retry(self, attempts: int = 2):
+        return ET.fromstring("<hierarchy/>")
+
+    def send_message(self, text: str) -> bool:
+        self.messages.append(text)
+        return self.send_ok
+
+    def ensure_input_clean(self) -> str:
+        self.input_clean_calls += 1
+        return "文字模式已就绪（测试桩）"
+
+    def learn_send_point(self) -> bool:
+        self.learned += 1
+        return True
+
+    def blind_send_ready(self) -> bool:
+        return True
 
     def app_state_with_root(self, attempts: int = 2):
         return self.STATE_CHAT, ET.fromstring("<hierarchy/>")
@@ -192,7 +240,7 @@ def cleanup(root: Path) -> None:
     shutil.rmtree(root, ignore_errors=True)
 
 
-def make_bridge(root: Path, cfg_extra: dict | None = None):
+def make_bridge(root: Path, cfg_extra: dict | None = None, logger=None):
     """建一个桥接实例，并把所有持久化状态换成本次用例专用的临时文件。"""
     _SEQ["n"] += 1
     n = _SEQ["n"]
@@ -205,7 +253,7 @@ def make_bridge(root: Path, cfg_extra: dict | None = None):
             cfg[k] = v
     fwd = FakeForwarder()
     br = bridge_mod.MessageBridge(cfg, adb=None, xtc=None, forwarder=fwd,
-                                  logger=_Silent())
+                                  logger=logger if logger is not None else _Silent())
     br.msgs = MessageLog(path=str(root / f"msgs{n}.json"), cap=0, shard_size=0)
     br.history = bridge_mod.HistoryFilter(store_path=str(root / f"history{n}.json"))
     br.echo = bridge_mod.EchoFilter(store_path=str(root / f"echo{n}.json"))
@@ -286,6 +334,53 @@ SHOT_B = b"\x89PNG\r\n\x1a\n" + b"screenshot-B" * 30
 def _photo_bubble(text="图片", label=""):
     return {"text": text, "own_label": label, "time_label": label,
             "image": True, "sticker": False}
+
+
+class _FakeMediaStore:
+    """历史图片仓库的替身：只认一个编码，返回固定字节。"""
+
+    def __init__(self, code: str, data: bytes):
+        self.code = code
+        self.data = data
+
+    def load(self, code: str) -> bytes:
+        return self.data if str(code) == self.code else b""
+
+    def path_of(self, code: str):
+        return None
+
+
+def _cmd_round(br, side: str, text: str, label: str) -> bool:
+    """模拟一轮"轮询发现命令 + 工作线程执行"，返回本轮是否真的执行了命令。
+
+    与线上顺序一致：`_cmd_text_handled` 判重 -> `_maybe_xtc_cmd` 入队 ->
+    工作线程 `_handle_cmd_job`（成功写 done / 失败进退避）。
+    """
+    if br._cmd_text_handled(side, text, label):
+        return False
+    before = br._job_queue.qsize()
+    br._maybe_xtc_cmd(side, text, label)
+    if br._job_queue.qsize() == before:
+        return False
+    job = br._job_queue.get_nowait()
+    if job[0] != "cmd":
+        return False
+    handler = getattr(br, "_handle_cmd_job", None)
+    if callable(handler):
+        handler(job[1])
+    else:
+        # 旧实现（rc.4 基线）的工作线程逻辑：成功写 done、失败只复位 seen_text。
+        # 保留它，是为了让本用例在**未修复**的代码上也能跑出"重复执行/无限重试"的
+        # 红灯，而不是因为缺方法直接 AttributeError。
+        ident = br._cmd_pending.pop(job[1], None)
+        ok = br._do_cmd_job(job[1])
+        if ok and ident is not None:
+            br._cmd_done_add(ident[0], job[1], ident[1])
+        elif not ok and ident is not None:
+            with br._cmd_lock:
+                if br._cmd_seen_text.get((ident[0], job[1])) == ident[1]:
+                    br._cmd_seen_text.pop((ident[0], job[1]), None)
+    return True
 
 
 # ------------------------------------------------------------------ A1
@@ -667,6 +762,245 @@ def test_b3_poll_skips_wrong_chat() -> None:
         cleanup(root)
 
 
+# ------------------------------------------------------------------ B3 入口收敛
+def test_b3_catchup_requires_target_chat() -> None:
+    """B3 遗留：`--catchup` 停在别人的聊天里时不能补发别人的消息。
+
+    旧实现只在 `not is_in_chat()` 时才 `open_chat`：停在「奶奶」的聊天里执行
+    `--catchup`，它认为"已经在聊天页"，于是把奶奶家的私事当孩子消息补发，
+    抬头还写「小宝」。现在无条件 open_chat + dump 后再核对一次标题。
+    """
+    root = tmp_root()
+    try:
+        br, fwd, xtc = make_backlog_bridge(
+            root, [{"text": "奶奶家的私事", "own_label": "", "time_label": ""}])
+        xtc.contact = "奶奶"
+        forward_calls: list = []
+        br._do_forward_job = lambda *a, **k: forward_calls.append((a, k))
+        n = br.catchup_now()
+        check("停在别人的聊天里时 --catchup 不补发",
+              n == 0 and not forward_calls, f"n={n} forward={len(forward_calls)}")
+        check("--catchup 无条件尝试进入目标聊天（不再信任 is_in_chat）",
+              xtc.open_chat_calls == ["小宝"], str(xtc.open_chat_calls))
+
+        # 对照：成功进入目标聊天后仍能正常补发
+        def nav_ok(contact):
+            xtc.contact = contact
+            xtc.open_chat_calls.append(contact)
+            return True
+
+        xtc.open_chat = nav_ok
+        n2 = br.catchup_now()
+        check("进入目标聊天后 --catchup 正常补发",
+              n2 == 1 and len(forward_calls) == 1,
+              f"n2={n2} forward={len(forward_calls)}")
+    finally:
+        cleanup(root)
+
+
+def test_b3_reply_into_xtc_requires_target_chat() -> None:
+    """B3 遗留：命令回执不能因为"已经在某个聊天页"就写进别人的会话。"""
+    root = tmp_root()
+    try:
+        br, fwd = make_bridge(root)
+        xtc = FakeXtc([], contact="奶奶")
+        br.xtc = xtc
+        ok = br._reply_into_xtc("命令结果")
+        check("停在别人聊天里时命令回执不发送",
+              ok is False and xtc.messages == [], f"ok={ok} messages={xtc.messages}")
+        check("回执入口无条件尝试进入目标聊天",
+              xtc.open_chat_calls == ["小宝"], str(xtc.open_chat_calls))
+        check("没发出去就不写回声表", br.echo.is_echo("命令结果") is False)
+
+        xtc.contact = "小宝"
+        xtc.open_chat = lambda c: True
+        ok2 = br._reply_into_xtc("命令结果2")
+        check("进入目标聊天后正常回执",
+              ok2 is True and xtc.messages == ["命令结果2"],
+              f"ok2={ok2} messages={xtc.messages}")
+        check("成功发出后写回声表", br.echo.is_echo("命令结果2") is True)
+    finally:
+        cleanup(root)
+
+
+def test_b3_init_only_learns_in_target_chat() -> None:
+    """B3 遗留：初始化第 4 步不能把"已经在某个聊天页"当成已就位。
+
+    旧实现 `if is_in_chat(): msgs.append("已在聊天页")`，接着第 5/6 步就在**别人的
+    聊天**里清输入框、学"发送按钮坐标"，预输入会把 QQ 消息盲点进别人的会话。
+    """
+    root = tmp_root()
+    try:
+        br, fwd = make_bridge(root)
+        xtc = FakeXtc([], contact="奶奶")
+        br.xtc = xtc
+        br._do_init_job("")
+        check("初始化无条件尝试进入目标聊天（3 次重试）",
+              xtc.open_chat_calls == ["小宝", "小宝", "小宝"], str(xtc.open_chat_calls))
+        check("未进入目标聊天时不学发送按钮坐标", xtc.learned == 0, str(xtc.learned))
+        check("未进入目标聊天时不清理输入框",
+              xtc.input_clean_calls == 0, str(xtc.input_clean_calls))
+
+        xtc2 = FakeXtc([], contact="小宝")
+        xtc2.open_chat = lambda c: True
+        br.xtc = xtc2
+        br._do_init_job("")
+        check("确认在目标聊天后才清输入框并学发送按钮坐标",
+              xtc2.input_clean_calls == 1 and xtc2.learned == 1,
+              f"clean={xtc2.input_clean_calls} learned={xtc2.learned}")
+    finally:
+        cleanup(root)
+
+
+def test_b3_blind_send_gate_requires_verified_title() -> None:
+    """B3 的**发送侧**泄漏：停在「小宝的妈妈」聊天里时预输入门闩不能放行「小宝」。
+
+    `_blind_send_allowed` 用"包含式"比标题，旧轮询又在读标题/校验**之前**就刷新
+    `_chat_ok_ts`，于是 "小宝" in "小宝的妈妈" 成立 -> 预输入把 QQ 消息盲点进
+    别人的聊天。现在只有标题确认就是目标联系人才刷新这个门闩。
+    """
+    root = tmp_root()
+    try:
+        br, fwd, xtc = make_backlog_bridge(root, [])
+        br._poll_interval = 0.05
+        xtc.contact = "小宝的妈妈"
+        xtc.text, xtc.kind, xtc.time_label = "晚安", "text", ""
+        calls = install_forward_spy(br)
+        run_poll(br, 0.15)
+        check("标题不是目标（小宝的妈妈 vs 小宝）时不允许预输入盲发",
+              br._blind_send_allowed("小宝") is False,
+              f"title={br._chat_ok_title!r} ts_ok={br._chat_ok_ts}")
+        check("停在别人聊天里时不转发任何消息", len(calls) == 0,
+              f"入队 {len(calls)} 次: {[c['text'] for c in calls]}")
+    finally:
+        cleanup(root)
+
+
+# ------------------------------------------------------------------ B5 命令身份
+def test_b5_cmd_identity_uses_last_nonempty_label() -> None:
+    """B5 遗留：日期节点滚出屏幕后标签变空，同一条命令不能被再执行一次。"""
+    root = tmp_root()
+    try:
+        br, fwd = make_bridge(root)
+        br._reply_into_xtc = lambda text: True
+        cmd = "/小天才 帮助"
+        check("带标签 16:18 时执行一次", _cmd_round(br, "watch", cmd, "16:18") is True)
+        check("日期节点消失（标签为空）后不再执行",
+              _cmd_round(br, "watch", cmd, "") is False)
+        check("再跑一轮仍不执行", _cmd_round(br, "watch", cmd, "") is False)
+        check("新时间组 17:20 会再执行一次",
+              _cmd_round(br, "watch", cmd, "17:20") is True)
+        check("新组之后标签又消失也不重复",
+              _cmd_round(br, "watch", cmd, "") is False)
+
+        own = "/小天才 关于"
+        check("家长侧：带标签执行", _cmd_round(br, "own", own, "16:18") is True)
+        check("家长侧：标签消失不执行", _cmd_round(br, "own", own, "") is False)
+        check("家长侧：新标签再执行一次", _cmd_round(br, "own", own, "17:20") is True)
+
+        # 标签**始终**读不到：同组相同命令只执行一次（有意的保守语义）
+        br2, _ = make_bridge(root)
+        br2._reply_into_xtc = lambda text: True
+        check("标签恒空时第一次执行", _cmd_round(br2, "watch", cmd, "") is True)
+        check("标签恒空时同一条命令只执行一次",
+              _cmd_round(br2, "watch", cmd, "") is False)
+        check("标签恒空时再跑仍不执行", _cmd_round(br2, "watch", cmd, "") is False)
+
+        # A6 的失败复位路径也必须走**同一个有效标签**：标签变空后仍要能重试
+        br3, _ = make_bridge(root)
+        br3._reply_into_xtc = lambda text: False
+        br3._CMD_RETRY_BACKOFF = (0.0, 0.0, 0.0)
+        check("首次执行（失败）", _cmd_round(br3, "watch", cmd, "16:18") is True)
+        check("失败后标签消失仍会重试（沿用有效标签）",
+              _cmd_round(br3, "watch", cmd, "") is True)
+    finally:
+        cleanup(root)
+
+
+# ------------------------------------------------------------------ A6 重试上限/退避
+def test_a6_cmd_retry_bounded_with_backoff() -> None:
+    """A6 遗留：失败重试必须有次数上限 + 退避，不能每 2 秒无限重跑。"""
+    root = tmp_root()
+    try:
+        capture = _Capture()
+        br, fwd = make_bridge(root, logger=capture)
+        br._reply_into_xtc = lambda text: False
+        br._CMD_RETRY_BACKOFF = (0.0, 0.0, 0.0)   # 用例不必真的等 80 秒
+        cmd = "/小天才 关于"
+        rounds = [_cmd_round(br, "watch", cmd, "16:18") for _ in range(4)]
+        check("连续失败 4 轮只执行 3 次并最终停止重试",
+              rounds == [True, True, True, False], str(rounds))
+        check("超过上限后写 done（同一条命令不再重试）",
+              br._cmd_done_has("watch", cmd, "16:18") is True)
+        check("超过上限后清掉退避状态", br._cmd_retries == {}, str(br._cmd_retries))
+        check("超过上限记一条 warning",
+              any("已停止重试" in w for w in capture.warnings), str(capture.warnings))
+        check("用户重新输入（新时间组）照常执行",
+              _cmd_round(br, "watch", cmd, "17:00") is True)
+
+        # 默认节奏：第 1 次失败后 5 秒才允许重试（不会每 2 秒重跑）
+        br2, _ = make_bridge(root)
+        br2._reply_into_xtc = lambda text: False
+        check("默认退避节奏是 5s/15s/60s",
+              tuple(br2._CMD_RETRY_BACKOFF) == (5.0, 15.0, 60.0),
+              str(br2._CMD_RETRY_BACKOFF))
+        check("第一次失败会真的执行", _cmd_round(br2, "watch", cmd, "16:18") is True)
+        rec = br2._cmd_retries.get(("watch", cmd), {})
+        wait = float(rec.get("next") or 0.0) - time.monotonic()
+        check("第一次失败后约 5s 才能重试", 3.0 <= wait <= 5.5, f"wait={wait:.2f}")
+        check("退避窗口内不会立刻重跑", _cmd_round(br2, "watch", cmd, "") is False)
+    finally:
+        cleanup(root)
+
+
+def test_a6_view_image_retry_does_not_resend_image() -> None:
+    """A6 遗留：查看图片的回执失败重试时，不能把整张图再发一遍。"""
+    root = tmp_root()
+    try:
+        br, fwd = make_bridge(root)
+        code = "abc123def456"
+        br.msgs.append("xtc", "小宝", "图片", media=code)
+        br.media_store = _FakeMediaStore(code, PHOTO_A)
+        replies: list[str] = []
+        state = {"ok": False}
+
+        def reply(text):
+            replies.append(text)
+            return state["ok"]
+
+        br._reply_into_xtc = reply
+        r1 = br._do_history_media_job(code, "")
+        check("第一次：图发出去了但回执失败 -> 返回 False",
+              r1 is False and len(fwd.images) == 1, f"r1={r1} images={len(fwd.images)}")
+        state["ok"] = True
+        r2 = br._do_history_media_job(code, "")
+        check("回执失败重试时 send_image 只被调用 1 次",
+              r2 is True and len(fwd.images) == 1, f"r2={r2} images={len(fwd.images)}")
+        check("重试补上了回执", len(replies) == 2 and "已重新发送" in replies[-1],
+              str(replies))
+        r3 = br._do_history_media_job(code, "")
+        check("命令完成后再执行一次仍会重发图（标记已清）",
+              r3 is True and len(fwd.images) == 2, f"r3={r3} images={len(fwd.images)}")
+
+        # 图本身没发成功 -> 重试仍要发图
+        br2, fwd2 = make_bridge(root)
+        br2.msgs.append("xtc", "小宝", "图片", media=code)
+        br2.media_store = _FakeMediaStore(code, PHOTO_A)
+        fwd2.image_ok = False
+        state2 = {"ok": False}
+        br2._reply_into_xtc = lambda text: state2["ok"]
+        r4 = br2._do_history_media_job(code, "")
+        check("图片发送失败 -> 返回 False",
+              r4 is False and len(fwd2.images) == 1, f"r4={r4} images={len(fwd2.images)}")
+        fwd2.image_ok = True
+        state2["ok"] = True
+        r5 = br2._do_history_media_job(code, "")
+        check("图没发成功时重试仍会发图",
+              r5 is True and len(fwd2.images) == 2, f"r5={r5} images={len(fwd2.images)}")
+    finally:
+        cleanup(root)
+
+
 # ------------------------------------------------------------------ main
 def main() -> int:
     tests = [
@@ -679,6 +1013,13 @@ def main() -> int:
         test_a5_webhook_allow_scope_semantics,
         test_a6_history_commands_report_writeback_failure,
         test_b3_poll_skips_wrong_chat,
+        test_b3_catchup_requires_target_chat,
+        test_b3_reply_into_xtc_requires_target_chat,
+        test_b3_init_only_learns_in_target_chat,
+        test_b3_blind_send_gate_requires_verified_title,
+        test_b5_cmd_identity_uses_last_nonempty_label,
+        test_a6_cmd_retry_bounded_with_backoff,
+        test_a6_view_image_retry_does_not_resend_image,
     ]
     for fn in tests:
         print(f"--- {fn.__name__} ---")
