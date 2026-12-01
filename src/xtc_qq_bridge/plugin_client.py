@@ -14,7 +14,33 @@ from __future__ import annotations
 import json
 import socket
 import urllib.error
+import urllib.parse
 import urllib.request
+
+
+def _auth_request(base_url: str, path: str, token: str,
+                  headers: dict | None = None) -> tuple[str, dict]:
+    """拼出带鉴权的请求 URL 与请求头（token 为空时不加任何鉴权信息）。
+
+    为什么不能无脑塞进 `X-Bridge-Token` 头：HTTP 头只能按 latin-1 编码，
+    token 含中文/emoji 时 `urllib` 会抛 `UnicodeEncodeError` —— 客户端直接
+    崩在组包阶段，watch 线程重试也救不回来，`/api/result` 回执全丢。
+    这种情况下改走 `?access_token=<percent-encoded>`：桥接侧 qq_webhook.py
+    与插件 _auth 都同时接受请求头与查询参数（且都是**请求头优先**），两端
+    约定一致。ASCII / latin-1 token 的行为保持原样（仍走请求头）。
+    """
+    headers = dict(headers or {})
+    token = str(token or "")
+    url = base_url + path
+    if not token:
+        return url, headers
+    try:
+        token.encode("latin-1")
+    except UnicodeEncodeError:
+        sep = "&" if "?" in url else "?"
+        return url + sep + "access_token=" + urllib.parse.quote(token, safe=""), headers
+    headers["X-Bridge-Token"] = token
+    return url, headers
 
 
 class PluginClient:
@@ -62,10 +88,10 @@ class PluginClient:
             "message": message,
         }
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            self.base_url + "/api/forward", data=data, method="POST",
-            headers={"Content-Type": "application/json",
-                     "X-Bridge-Token": self.token})
+        url, headers = _auth_request(
+            self.base_url, "/api/forward", self.token,
+            {"Content-Type": "application/json"})
+        req = urllib.request.Request(url, data=data, method="POST", headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 body = r.read().decode("utf-8", errors="replace")
@@ -114,10 +140,10 @@ class PluginClient:
             "image_b64": image_b64,
         }
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            self.base_url + "/api/forward", data=data, method="POST",
-            headers={"Content-Type": "application/json",
-                     "X-Bridge-Token": self.token})
+        url, headers = _auth_request(
+            self.base_url, "/api/forward", self.token,
+            {"Content-Type": "application/json"})
+        req = urllib.request.Request(url, data=data, method="POST", headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 body = r.read().decode("utf-8", errors="replace")
@@ -156,10 +182,8 @@ class PluginClient:
         """把命令处理结果回传给插件（插件据此在原会话引用+@ 回复发送人）。"""
         payload = {"request_id": request_id, "message": message}
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            self.base_url + "/api/result", data=data, method="POST",
-            headers={"Content-Type": "application/json",
-                     "X-Bridge-Token": self.token})
+        url, headers = _auth_request(self.base_url, "/api/result", self.token)
+        req = urllib.request.Request(url, data=data, method="POST", headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 return r.status == 200
@@ -170,10 +194,9 @@ class PluginClient:
     def _post(self, path: str, payload: dict, timeout: float = 30.0) -> dict | None:
         """POST 到插件端点并解析 JSON；失败返回 None。"""
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            self.base_url + path, data=data, method="POST",
-            headers={"Content-Type": "application/json",
-                     "X-Bridge-Token": self.token})
+        url, headers = _auth_request(
+            self.base_url, path, self.token, {"Content-Type": "application/json"})
+        req = urllib.request.Request(url, data=data, method="POST", headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 body = r.read().decode("utf-8", errors="replace")

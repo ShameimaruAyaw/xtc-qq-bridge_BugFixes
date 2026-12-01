@@ -36,7 +36,11 @@ except Exception:  # noqa: BLE001 兜底失败不影响主流程
     pass
 
 
-from ..config import load_config  # noqa: E402
+from ..config import (  # noqa: E402
+    load_config,
+    normalize_bind_host,
+    normalize_bind_port,
+)
 
 
 def install_plugin(dest: str = "") -> int:
@@ -196,6 +200,60 @@ def _load_dump_ui():
         spec.loader.exec_module(module)
         return module
     return None
+
+
+def start_webhook(cfg: dict, bridge, log=None):
+    """按 config.yaml -> webhook 段创建并启动反向回调服务；未启用时返回 None。
+
+    失败路径必须**先停桥接再退出**：旧实现把 host/port 归一写成
+    `wh_cfg.get("host", "127.0.0.1")` + `int(wh_cfg.get("port", 5000))`，
+    `host:`（null）会在 `ThreadingHTTPServer` 里抛 TypeError，而这里只捕 OSError，
+    于是裸栈退出，`bridge.start()` 已经拉起的轮询线程与 ADB 连接没人收尾。
+    统一收口后：配置错误给出可照改的中文提示，端口占用给出换端口提示，
+    两种情况都尽量 `bridge.stop()` 后再 SystemExit(1)。
+    """
+    wh_cfg = cfg.get("webhook") or {}
+    if not wh_cfg.get("enabled"):
+        return None
+
+    def _emit(level: str, msg: str) -> None:
+        if log is not None:
+            getattr(log, level, log.info)(msg)
+        else:
+            print(msg)
+
+    def _warn(msg: str) -> None:
+        _emit("warning", f"[警告] {msg}")
+
+    from ..qq_webhook import create_webhook_server
+
+    try:
+        # host 留空/null 回落到 127.0.0.1 并告警（绝不静默监听 0.0.0.0）；
+        # port 为空/非整数/越界直接给带字段名的报错。
+        wh_host = normalize_bind_host(wh_cfg.get("host", "127.0.0.1"),
+                                      where="webhook.host", warn=_warn)
+        wh_port = normalize_bind_port(wh_cfg.get("port", 5000),
+                                      where="webhook.port")
+        webhook_server = create_webhook_server(
+            bridge, host=wh_host, port=wh_port,
+            path=wh_cfg.get("path", "/qq_callback"),
+            token=wh_cfg.get("token", ""), logger=log)
+    except (OSError, ValueError, SystemExit) as e:
+        reason = str(e) or type(e).__name__
+        _emit("error", f"反向回调启动失败：{reason}")
+        _emit("error", "请检查 config.yaml -> webhook.host / webhook.port"
+                       "（端口被占用或配置非法）；只做 QQ->手表 方向时可先把"
+                       " webhook.enabled 设为 false。")
+        try:
+            bridge.stop()
+        except Exception as stop_err:  # noqa: BLE001 停止失败不掩盖原始错误
+            _emit("warning", f"[警告] 启动失败后停止桥接时出错: {stop_err}")
+        raise SystemExit(1) from e
+
+    threading.Thread(target=webhook_server.serve_forever, daemon=True).start()
+    _emit("info", f"反向回调已启动: http://{wh_host}:{wh_port}"
+                  f"{wh_cfg.get('path', '/qq_callback')}")
+    return webhook_server
 
 
 def main() -> None:
@@ -392,30 +450,12 @@ def main() -> None:
     # 任务队列没有消费者；先把 webhook 起起来的话，插件发来的入站消息会拿到
     # 200 OK 却被静默丢弃（旧代码的注释写着"不启动 webhook"，实现却正好相反）。
     # 顺带也避免端口被占用时 OSError 把 --catchup 补发流程直接打断。
-    webhook_server = None
+    webhook_server = start_webhook(cfg, bridge, log)
     wh_cfg = cfg.get("webhook") or {}
-    if wh_cfg.get("enabled"):
-        from ..qq_webhook import create_webhook_server
-        wh_host = wh_cfg.get("host", "127.0.0.1")
-        wh_port = int(wh_cfg.get("port", 5000))
-        try:
-            webhook_server = create_webhook_server(
-                bridge, host=wh_host, port=wh_port,
-                path=wh_cfg.get("path", "/qq_callback"),
-                token=wh_cfg.get("token", ""), logger=log)
-        except OSError as e:
-            # 端口被占用（旧实例没退干净、别的程序占了 5000）是最常见的部署事故。
-            # 裸抛 OSError 只有一句 "[Errno 98] Address already in use"，用户不知道该改哪里。
-            log.error(f"反向回调启动失败：无法监听 {wh_host}:{wh_port}（{e}）")
-            log.error("请关掉占用该端口的程序，或修改 config.yaml -> webhook.port；"
-                      "只做 QQ->手表 方向时可先把 webhook.enabled 设为 false。")
-            raise SystemExit(1) from e
-        threading.Thread(target=webhook_server.serve_forever, daemon=True).start()
-        log.info(f"反向回调已启动: http://{wh_host}:{wh_port}"
-                 f"{wh_cfg.get('path', '/qq_callback')}")
-        if not (wh_cfg.get("allow_from") or wh_cfg.get("allow_groups")):
-            log.warning("webhook 白名单为空：QQ->小天才 将拒绝所有消息，"
-                        "请在 config.yaml -> webhook.allow_from（私聊）/ allow_groups（群聊）配置")
+    if webhook_server is not None and not (wh_cfg.get("allow_from")
+                                           or wh_cfg.get("allow_groups")):
+        log.warning("webhook 白名单为空：QQ->小天才 将拒绝所有消息，"
+                    "请在 config.yaml -> webhook.allow_from（私聊）/ allow_groups（群聊）配置")
 
     log.info("桥接运行中，Ctrl+C 退出")
     try:

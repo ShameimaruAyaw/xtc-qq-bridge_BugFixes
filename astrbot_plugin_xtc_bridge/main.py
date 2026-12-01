@@ -68,6 +68,12 @@ _USAGE = ("用法：\n"
           "/小天才 关于          查看版本、作者、仓库、许可证信息\n"
           "/小天才 命令模式      切换命令模式（开=仅命令转发；关=所有新消息都转发）")
 
+# 桥接没有回 /api/result（插件侧等待超时 / 桥接未确认送达）时的统一失败提示。
+# 旧实现超时返回 None 后调用方直接 `return`，用户只看到"命令没反应"，
+# 分不清是桥接没起来、白名单挡了、还是 QQ 侧发送失败。
+_NO_RESULT_TEXT = ("桥接未返回结果（可能超时或未确认送达），请检查桥接日志"
+                   "（webhook 端口/token 是否与插件一致、QQ 目标是否配置正确）")
+
 
 def _as_int(value, default: int) -> int:
     """把请求体里的值安全地转成 int。
@@ -88,6 +94,21 @@ def _as_int(value, default: int) -> int:
         return int(value)
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _token_ok(got: str, expected: str) -> bool:
+    """常量时间比较 token，按 **UTF-8 字节** 比较。
+
+    `hmac.compare_digest` 对 str 只接受 ASCII：token 里带中文/emoji 时旧实现
+    `compare_digest(str(got), str(expected))` 抛 TypeError，又被宽泛 except
+    吞成 False —— 配置完全正确也恒返回 401。桥接侧 qq_webhook._token_ok 已按
+    同样的方式修过，这里保持一致。
+    """
+    try:
+        return hmac.compare_digest(str(got or "").encode("utf-8"),
+                                   str(expected or "").encode("utf-8"))
+    except Exception:  # noqa: BLE001 非常规类型（如 surrogate）一律当不通过
+        return False
 
 
 def _consume_future_exception(future: Future) -> None:
@@ -415,6 +436,8 @@ class Main(star.Star):
         result = await self._post_and_wait(event, message=message, timeout=90)
         if result:
             event.set_result(event.plain_result(result))
+        else:
+            self._fail_no_result(event)
 
     async def _login_flow(self, event: AstrMessageEvent) -> None:
         """/小天才 登录：先发"正在登录"，结果回来再引用+@ 回复。"""
@@ -425,12 +448,16 @@ class Main(star.Star):
         result = await self._post_and_wait(event, action="login", timeout=120)
         if result:
             event.set_result(event.plain_result(result))
+        else:
+            self._fail_no_result(event)
 
     async def _toggle_flow(self, event: AstrMessageEvent, action: str) -> None:
         """/小天才 自动登录 / 初始化：POST 给桥接，等待结果回复。"""
         result = await self._post_and_wait(event, action=action, timeout=120)
         if result:
             event.set_result(event.plain_result(result))
+        else:
+            self._fail_no_result(event)
 
     async def _history_flow(self, event: AstrMessageEvent, args: str) -> None:
         """/小天才 历史消息 [条数] [来源]：让桥接读取本地消息库并回传。
@@ -455,6 +482,9 @@ class Main(star.Star):
             event, action="history",
             extra={"history_count": count, "history_source": source}, timeout=150)
         if not result:
+            # 桥接超时/未回传时不能直接 return：ProcessStage 会认为事件没被处理，
+            # 把命令原文再交给 LLM（用户额外收到一条 AI 回复），这里必须给出反馈。
+            self._fail_no_result(event)
             return
         if len(result) > 1200:
             # 超长**必须分片发**：AstrBot 会把"一条超长纯文本"包成合并转发 Node
@@ -482,10 +512,11 @@ class Main(star.Star):
         if result:
             event.set_result(event.plain_result(result))
         else:
-            # 桥接已把图直接发到 QQ；没有文本回传时也要给一句确认，别让用户干等
-            await self._send_plain_to_session(
-                event, f"已请求重新发送历史图片 #{code}（若几秒内没看到，"
-                       "请检查桥接日志与 QQ 目标配置）")
+            # 没有文本回传时**不能**说"已请求成功"：图片可能已经由桥接直接发到
+            # QQ，也可能因为 target.xtc_contact 为空/未确认送达而根本没发。
+            # 统一走带 event 的失败回复，让用户知道去查桥接日志。
+            self._fail_no_result(
+                event, f"历史图片 #{code} 是否已发出请以 QQ 实际收到的为准。")
 
     async def _send_plain_chunks(self, event: AstrMessageEvent, text: str,
                                  chunk: int = 1100) -> None:
@@ -517,19 +548,75 @@ class Main(star.Star):
             head = f"（{i}/{total}）\n" if total > 1 else ""
             await self._send_plain_to_session(event, head + part)
 
+    def _fail_no_result(self, event: AstrMessageEvent, extra: str = "") -> None:
+        """桥接没回 /api/result 时给用户明确失败反馈（并标记事件已处理）。
+
+        为什么必须走 `event.set_result` 而不是只打日志/直接 return：
+        AstrBot 的 ProcessStage 只有在
+        `not event._has_send_oper and event.is_at_or_wake_command and not event.call_llm`
+        同时成立时才会把消息交给 LLM。`set_result` 会让 respond 阶段通过
+        `event.send()` 真正发出回复并置 `_has_send_oper`，于是既给了用户反馈，
+        又不会让命令原文再被 AI 答一遍。`extra` 用于补充命令相关的说明。
+        """
+        text = _NO_RESULT_TEXT + (f"\n{extra}" if extra else "")
+        event.set_result(event.plain_result(text))
+        self._mark_event_handled(event)
+
+    @staticmethod
+    def _mark_event_handled(event: AstrMessageEvent) -> None:
+        """把事件标记成"已有发送动作"，阻止 AstrBot 再把命令文本交给 LLM。
+
+        依据 AstrBot 4.27.4 源码（astrbot/core/pipeline/process_stage/stage.py）：
+        LLM 分支的闸门是 `not event._has_send_oper`，而 `event.set_result()` 本身
+        **不**置这个标志 —— handler 返回后 StarRequestSubStage 还会
+        `event.clear_result()`，带外 `context.send_message()` 更不会。正常回复
+        由 respond 阶段的 `event.send()` 置位；这里只用于"带外发送"或"已排好
+        回包"的兜底，置位后不影响 respond 阶段继续发送 result。
+        """
+        if getattr(event, "_has_send_oper", False):
+            return
+        try:
+            event._has_send_oper = True
+        except Exception:  # noqa: BLE001 只读/影子事件置不了就放弃（不影响发送）
+            pass
+
     async def _send_plain_to_session(self, event: AstrMessageEvent, text: str) -> None:
-        """直接向事件所在会话发送纯文本（绕过 result_decorate 的合并转发转换）。"""
+        """向事件所在会话发送纯文本（绕过 result_decorate 的合并转发转换）。
+
+        **优先用 `event.send()`**：平台适配器会真正发出消息，AstrBot 基类同时把
+        `event._has_send_oper` 置位；旧实现只用 `context.send_message()`，那是
+        带外发送 —— 既不改事件标志、也不设置 result，ProcessStage 的 LLM 闸门
+        依然成立，于是超长历史命令的原文又被交给 LLM（用户额外收到 AI 回复）。
+        `event.send()` 不可用（影子事件）或抛错时才退回按会话直发，并显式补上
+        "已处理"标志。
+        """
+        chain = MessageChain().message(text)
+        send = getattr(event, "send", None)
+        if callable(send):
+            try:
+                await send(chain)
+            except Exception as e:  # noqa: BLE001 平台发送失败时退回带外发送
+                self._lg().warning(
+                    f"[xtc_qq_bridge] 会话内发送失败（改走带外发送）: {e}")
+            else:
+                # 正常平台 send 会自己置位；个别适配器可能没调用 super()，
+                # 这里补一次，保证长历史分片后一定不会再触发 LLM。
+                self._mark_event_handled(event)
+                return
         platform = event.session.platform_id
         if event.get_group_id():
             session = f"{platform}:GroupMessage:{event.get_group_id()}"
         else:
             session = f"{platform}:FriendMessage:{event.get_sender_id()}"
         try:
-            ok = await self.context.send_message(session, MessageChain().message(text))
+            ok = await self.context.send_message(session, chain)
             if not ok:
                 self._lg().error("[xtc_qq_bridge] 历史消息纯文本发送失败（会话/平台不可用）")
         except Exception as e:  # noqa: BLE001
             self._lg().exception(f"[xtc_qq_bridge] 历史消息纯文本发送异常: {e}")
+        finally:
+            # 带外发送不经过 event，必须显式置标志，否则等于什么都没发。
+            self._mark_event_handled(event)
 
     def _toggle_command_mode(self, event: AstrMessageEvent) -> None:
         """/小天才 命令模式：本地切换（写回插件配置）。"""
@@ -653,16 +740,74 @@ class Main(star.Star):
     def _http_post(url: str, payload: dict, token: str) -> str:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json"}
+        token = str(token or "")
         if token:
-            headers["X-Bridge-Token"] = token
+            try:
+                token.encode("latin-1")
+            except UnicodeEncodeError:
+                # HTTP 头只能 latin-1：中文/emoji token 塞进头会抛
+                # UnicodeEncodeError，被上层吞成"桥接未连接"。桥接的
+                # qq_webhook 同时接受 access_token 查询参数（请求头优先），
+                # 这里改走 query，两端约定一致。
+                sep = "&" if "?" in url else "?"
+                url = url + sep + "access_token=" + urllib.parse.quote(token, safe="")
+            else:
+                headers["X-Bridge-Token"] = token
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.read().decode("utf-8", "replace").strip()
 
     # ------------------------------------------------------------------ Python -> QQ
+    def _normalize_http_host(self, value) -> str:
+        """归一化插件 HTTP 监听地址（与桥接侧 webhook.host 同一规则）。
+
+        `http_host:` 留空/null 时旧实现把空串直接交给 `ThreadingHTTPServer`，
+        结果绑定到 0.0.0.0（所有网卡）；null 则抛
+        `TypeError: str, bytes or bytearray expected, not NoneType`。
+        空值一律回落 127.0.0.1 并告警，绝不静默监听 0.0.0.0；
+        非字符串（类型写错）直接报清晰错误。
+        """
+        if value is None or (isinstance(value, str) and not value.strip()):
+            self._lg().warning(
+                "[xtc_qq_bridge] http_host 为空（或未填写），已回落到 127.0.0.1；"
+                "不会监听 0.0.0.0（如需局域网访问请显式填写 0.0.0.0 或本机 IP）")
+            return "127.0.0.1"
+        if not isinstance(value, str):
+            raise ValueError(
+                "插件配置 http_host 必须是字符串（例如 \"127.0.0.1\"），"
+                f"当前是 {type(value).__name__}（{value!r}）。")
+        return value.strip()
+
+    def _normalize_http_port(self, value) -> int:
+        """归一化插件 HTTP 端口；空/非整数/越界给出明确报错。
+
+        旧实现 `int(self.config.get("http_port", 11452))` 在 `http_port:`
+        （null）或 `"abc"` 时抛 TypeError/ValueError，插件加载直接失败，
+        日志里只有裸栈。这里换成能照着改的中文提示（0 允许，表示系统分配）。
+        """
+        if value is None or (isinstance(value, str) and not value.strip()):
+            raise ValueError(
+                "插件配置 http_port 为空，请填写 0-65535 的端口号（默认 11452），"
+                "或删除该配置项使用默认值。")
+        if isinstance(value, bool):
+            raise ValueError(
+                f"插件配置 http_port 必须是整数端口号，当前是布尔值（{value!r}）。")
+        if isinstance(value, int):
+            port = value
+        elif isinstance(value, str) and value.strip().isdigit():
+            port = int(value.strip())
+        else:
+            raise ValueError(
+                "插件配置 http_port 必须是整数端口号（如 11452），"
+                f"当前是 {type(value).__name__}（{value!r}）。")
+        if not 0 <= port <= 65535:
+            raise ValueError(
+                f"插件配置 http_port={value!r} 超出端口范围（0-65535）。")
+        return port
+
     def _start_http(self) -> None:
-        host = self.config.get("http_host", "127.0.0.1")
-        port = int(self.config.get("http_port", 11452))
+        host = self._normalize_http_host(self.config.get("http_host", "127.0.0.1"))
+        port = self._normalize_http_port(self.config.get("http_port", 11452))
         handler = type("XtcBridgeHandler", (_HttpHandler,), {"plugin": self})
         self._httpd = ThreadingHTTPServer((host, port), handler)
         threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
@@ -959,8 +1104,13 @@ class _HttpHandler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": "not found"}, 404)
 
     def _auth(self) -> bool:
-        """校验共享 token。用 `compare_digest` 比较：`==` 在长度不同的前缀上会提前返回，
-        属于可测量的时序侧信道（本机回环风险低，但这是免费的加固）。
+        """校验共享 token（请求头优先，其次 access_token 查询参数）。
+
+        比较走 `_token_ok`（UTF-8 字节的常量时间比较）：`compare_digest` 对
+        非 ASCII str 会抛 TypeError，旧实现把它吞成 False，于是 token 配了
+        中文就恒 401。查询参数是给"HTTP 头放不下"的 token 准备的 —— HTTP 头
+        只能 latin-1，桥接侧 PluginClient 遇到中文/emoji token 会改走
+        `?access_token=<percent-encoded>`（与 qq_webhook.py 的既有约定一致）。
         未配置 token 时保持旧行为（不校验），只是在日志里提示一次。"""
         expected = self.plugin.config.get("token", "") if self.plugin else ""
         if not expected:
@@ -971,10 +1121,16 @@ class _HttpHandler(BaseHTTPRequestHandler):
                     "（建议把桥接 forward.plugin.token 与插件 token 配成同一个随机串）")
             return True
         got = self.headers.get("X-Bridge-Token", "") or ""
-        try:
-            return hmac.compare_digest(str(got), str(expected))
-        except Exception:  # noqa: BLE001 比较失败一律当不通过
-            return False
+        if not got:
+            # 只有拿不到请求头时才看查询参数：保持"请求头优先"的既有语义，
+            # 避免两个来源不一致时被查询参数悄悄放行。
+            try:
+                query = urllib.parse.parse_qs(
+                    urllib.parse.urlparse(self.path).query)
+                got = (query.get("access_token") or [""])[0]
+            except Exception:  # noqa: BLE001 畸形 URL 当没带 token
+                got = ""
+        return _token_ok(got, expected)
 
     # 允许的最大请求体（字节）。转发图片是 base64，2 MB 图约 2.7 MB，给到 16 MB 足够；
     # 旧实现直接按 Content-Length 读入内存，一个畸形/恶意请求就能把插件内存吃光。
