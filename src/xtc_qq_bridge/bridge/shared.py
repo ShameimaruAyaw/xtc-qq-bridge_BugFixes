@@ -27,9 +27,17 @@ from .. import runtime_paths
 
 
 def make_forwarder(cfg: dict, logger=None):
-    """按 config.forward.mode 构造转发器。"""
+    """按 config.forward.mode 构造转发器。
+
+    未知/空 mode 会显式报错（SystemExit），不再落到 LogForwarder：后者 send()
+    恒返回 True，会把"没有真正发送"的消息标记成已转发并写进 7 天历史，
+    QQ 侧永远收不到也不会补发。配置加载（config.load_config）已经拦过一遍，
+    这里再拦是针对直接调 API / 旧配置文件绕过加载器的场景。
+    """
+    from ..config import normalize_forward_mode
+
     fwd = (cfg.get("forward") or {})
-    mode = fwd.get("mode", "log")
+    mode = normalize_forward_mode(fwd.get("mode", "log"))
     if mode == "plugin":
         pc = fwd.get("plugin", {})
         from ..plugin_client import PluginClient
