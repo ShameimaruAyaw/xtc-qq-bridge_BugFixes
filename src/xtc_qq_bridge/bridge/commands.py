@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from .shared import *  # noqa: F401,F403
+# 白名单归一与反向链路共用同一份实现：command 侧自己写一套时，字符串写法会被
+# 按字符拆开（`allow_from: "10001"` -> ['1','0',...]），`/小天才 提醒` 永远匹配不上群号。
+from .reverse import _allow_values
 from ..version import about_text
 
 
@@ -108,9 +111,11 @@ class CommandMixin:
         reply = None
         try:
             if sub in ("历史消息", "history"):
-                reply = self._cmd_history(args)      # None = 已同步执行并写回聊天
+                # 结果由子命令**自己写回聊天**，返回值是"写回是否成功"：
+                # 必须原样往上返回，失败才能让工作线程复位重试（A6）。
+                return self._settle_cmd_reply(self._cmd_history(args))
             elif sub in ("查看图片", "看图", "image"):
-                reply = self._cmd_view_image(args)
+                return self._settle_cmd_reply(self._cmd_view_image(args))
             elif sub in ("搜索", "search"):
                 reply = self._cmd_search(args)
             elif sub in ("在线人数", "online"):
@@ -128,8 +133,26 @@ class CommandMixin:
             return True
         return self._reply_into_xtc(reply)
 
-    def _cmd_history(self, args: str):
-        """参数：[条数] [来源]。返回 None=已执行（写回聊天）；str=帮助列表（参数错误）。"""
+    def _settle_cmd_reply(self, out) -> bool:
+        """把子命令的返回值归一成"回复是否成功"。
+
+        `历史消息` / `查看图片` 两个子命令的结果是**自己写回聊天 / 发回 QQ** 的，
+        不再走外层 `_reply_into_xtc`，所以它们直接返回 bool（写回是否成功）；
+        参数错误时它们仍返回帮助文本（str），这里再用 `_reply_into_xtc` 发出去。
+        以前这两个命令一律返回 None、外层当成"已回复"，写回失败也记成 done，
+        命令就永久丢了（A6）。
+        """
+        if isinstance(out, bool):
+            return out
+        if not out:
+            return True
+        return bool(self._reply_into_xtc(out))
+
+    def _cmd_history(self, args: str) -> bool | str:
+        """参数：[条数] [来源]。
+
+        返回 bool = 结果已写回聊天（True/False = 写回是否成功）；str = 帮助列表（参数错误）。
+        """
         n = 20
         source = ""
         parts = (args or "").split()
@@ -143,12 +166,14 @@ class CommandMixin:
                 n = 20
             if parts:
                 source = " ".join(parts).strip()
-        # 已处于工作线程：直接同步执行历史读取任务（结果写入小天才聊天）
-        self._do_history_job(n, "", into_chat=True, source=source)
-        return None
+        # 已处于工作线程：直接同步执行历史读取任务（结果写入小天才聊天）。
+        # 返回值必须是"写回是否成功"：失败时调用方不写 done，下一轮重试。
+        return self._do_history_job(n, "", into_chat=True, source=source)
 
-    def _cmd_view_image(self, args: str):
-        """参数：<编码>。返回 None=已执行（图直接发回 QQ）；str=帮助/错误提示。
+    def _cmd_view_image(self, args: str) -> bool | str:
+        """参数：<编码>。
+
+        返回 bool = 已执行（True/False = 回写聊天是否成功）；str = 帮助/参数错误提示。
 
         编码就是 `/小天才 历史消息` 里图片行尾的 `#xxxxxxxx`（去掉 # 输入）。
         允许只写前几位（唯一命中即可），也接受带 # 的写法。
@@ -157,9 +182,9 @@ class CommandMixin:
         if not code:
             return ("用法：/小天才 查看图片 <编码>\n"
                     "编码在 /小天才 历史消息 的图片行尾（#xxxxxxxx），可直接复制。")
-        # 已处于工作线程：直接同步执行（图通过转发器发回 QQ）
-        self._do_history_media_job(code, "")
-        return None
+        # 已处于工作线程：直接同步执行（图通过转发器发回 QQ）；
+        # 结果回写是否成功如实上报，失败才能重试（A6）。
+        return self._do_history_media_job(code, "")
 
     def _cmd_search(self, args: str) -> str:
         if not args:
@@ -279,10 +304,22 @@ class CommandMixin:
         return ok
 
     def _qq_scope(self) -> tuple[list[str], list[str]]:
-        """白名单范围：webhook.allow_from（私聊）+ allow_groups（群聊）。"""
+        """白名单范围：webhook.allow_from（私聊）+ allow_groups（群聊）。
+
+        归一语义与反向链路（reverse.py 的 `qq_sender_allowed`）**完全一致**：
+        都用 `reverse._allow_values` —— str/int 是单值（不拆字符）、list 逐项转 str。
+        旧实现写的是 `[str(x) for x in (wh.get(...) or [])]`：
+        `allow_from: "10001"` 会被拆成 ['1','0','0','0','1']，于是 `/小天才 提醒`
+        永远匹配不上群号；写成整数则直接 TypeError（A5）。
+        """
         wh = self.cfg.get("webhook") or {}
-        allow_from = [str(x) for x in (wh.get("allow_from") or [])]
-        allow_groups = [str(x) for x in (wh.get("allow_groups") or [])]
+        if not isinstance(wh, dict):
+            # 配置写坏了（例如整段写成了字符串）：按空白名单处理，至少不崩
+            return [], []
+        allow_from = sorted(_allow_values(wh.get("allow_from"), "allow_from",
+                                          self._warn_allow_field_once))
+        allow_groups = sorted(_allow_values(wh.get("allow_groups"), "allow_groups",
+                                            self._warn_allow_field_once))
         return allow_from, allow_groups
 
     @staticmethod
