@@ -217,6 +217,59 @@ def test_d2_unreadable_is_not_isolated() -> None:
               str(_texts(ml3.recent(20))))
 
 
+def test_d2_unreadable_shard_is_retried() -> None:
+    """启动时暂时读不了的分库必须进重试列表，后续查询/判重重新读到后并入。
+
+    修复前“下次查询再试”只是注释：`_older` 缓存 + “只读 seq < first”的条件让
+    read_shards>=2 时启动时被跳过的最新分库本进程永不重读 —— 判重/历史少一整库。
+    """
+    import xtc_qq_bridge.msg_log as msg_log_mod
+    from xtc_qq_bridge.msg_log import MessageLog
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "m.json"
+        ml = MessageLog(path=str(p), cap=0, shard_size=3)
+        for i in range(6):
+            ml.append("xtc", "张三", f"r{i}")
+        ml.flush()
+        check("重试：前置条件（两个分库）", len(ml._shard_files()) == 2,
+              str([f.name for f in ml._shard_files()]))
+
+        real_read = pathlib.Path.read_bytes
+        state = {"fail": True}
+
+        def flaky_read(self):
+            if self.name == "m-0002.json" and state["fail"]:
+                raise PermissionError("locked by antivirus")
+            return real_read(self)
+
+        old_interval = msg_log_mod._RETRY_INTERVAL
+        msg_log_mod._RETRY_INTERVAL = 0.0       # 测试里不要等节流窗口
+        pathlib.Path.read_bytes = flaky_read
+        try:
+            ml2 = MessageLog(path=str(p), cap=0, shard_size=3, read_shards=2)
+            check("重试：启动时只读到了老分库",
+                  _texts(ml2.recent(20)) == [f"r{i}" for i in range(3)],
+                  str(_texts(ml2.recent(20))))
+            check("重试：暂时不可读的分库进了重试列表",
+                  2 in ml2._retry_shards, str(sorted(ml2._retry_shards)))
+            check("重试：读失败没有被当成空库永久缓存",
+                  2 not in ml2._disk_cache, str(sorted(ml2._disk_cache)))
+
+            state["fail"] = False               # 文件恢复可读
+            # 先走判重路径：它必须自己触发重试，否则那一整库的消息会被当新消息重发
+            check("重试：恢复后判重能看到最新分库里的消息", ml2.seen("r5") is True)
+            got = _texts(ml2.recent(20))
+            check("重试：后续查询重新读到整库、顺序正确",
+                  got == [f"r{i}" for i in range(6)], str(got))
+            check("重试：成功并入后移除重试标记", not ml2._retry_shards,
+                  str(sorted(ml2._retry_shards)))
+            check("重试：恢复后 count 完整", ml2.count() == 6, str(ml2.count()))
+        finally:
+            pathlib.Path.read_bytes = real_read
+            msg_log_mod._RETRY_INTERVAL = old_interval
+
+
 def test_d2_isolate_failure_does_not_overwrite() -> None:
     """损坏但改名隔离失败：日志必须如实说“保留原样”，且后续写入不覆盖它。"""
     from xtc_qq_bridge.msg_log import MessageLog
@@ -258,10 +311,40 @@ def test_d3_clock_ahead_is_today() -> None:
     now = datetime(2026, 11, 30, 23, 10)
     check("快 3 分钟：算今天", abs_label("23:13", now) == "11-30 23:13",
           abs_label("23:13", now))
-    check("快 50 分钟：算今天（明确策略：容差外、12 小时内也按今天）",
+    check("快 50 分钟：算今天（容差 1 小时内）",
           abs_label("23:59", now) == "11-30 23:59", abs_label("23:59", now))
     check("慢 2 分钟：仍是今天", abs_label("23:08", now) == "11-30 23:08",
           abs_label("23:08", now))
+
+
+def test_d3_suspicious_future_falls_back_one_day() -> None:
+    """裸标签超前 >60 分钟：那是昨天的组标签，必须回退一天（D3 修正过头）。
+
+    修复前（第一版 D3）把 15 分钟~12 小时也按今天：昨天下午的组标签 `16:23`
+    在今天 13:00 被读成“今天 16:23”，身份翻转 -> 旧消息被当成新消息重发；
+    `media._label_age` 的 `max(0.0, ...)` 又会把负年龄夹成 0 不判 stale，
+    `forwarding._content_went_backwards` 也会因未来 `_fwd_clock` 丢弃之后的新消息。
+    """
+    from xtc_qq_bridge.utils.timelabel import abs_label
+
+    afternoon = datetime(2026, 12, 1, 13, 0)
+    check("13:00 读到 16:23 -> 昨天 16:23",
+          abs_label("16:23", afternoon) == "11-30 16:23", abs_label("16:23", afternoon))
+    check("00:05 读到 16:23 -> 昨天 16:23",
+          abs_label("16:23", datetime(2026, 12, 1, 0, 5)) == "11-30 16:23",
+          abs_label("16:23", datetime(2026, 12, 1, 0, 5)))
+    check("00:01 读到 23:59 -> 昨天 23:59",
+          abs_label("23:59", datetime(2026, 12, 1, 0, 1)) == "11-30 23:59",
+          abs_label("23:59", datetime(2026, 12, 1, 0, 1)))
+    check("+3 分钟：仍算今天（时钟漂移不触发回退）",
+          abs_label("13:03", afternoon) == "12-01 13:03", abs_label("13:03", afternoon))
+    check("+50 分钟：仍算今天（60 分钟容差内）",
+          abs_label("13:50", afternoon) == "12-01 13:50", abs_label("13:50", afternoon))
+    check("正常标签不变",
+          abs_label("08:15", afternoon) == "12-01 08:15", abs_label("08:15", afternoon))
+    check("显式「今天 16:23」不受回退影响",
+          abs_label("今天 16:23", afternoon) == "12-01 16:23",
+          abs_label("今天 16:23", afternoon))
 
 
 def test_d3_cross_midnight_still_yesterday() -> None:
@@ -414,6 +497,53 @@ def test_d5_rotation_save_failure_keeps_batch() -> None:
         got = _texts(ml2.recent(20))
         check("恢复后：六条消息一条不少", got == [f"m{i}" for i in range(6)], str(got))
         check("恢复后：重启 count 完整", ml2.count() == 6, str(ml2.count()))
+
+
+def test_d5_unverified_save_is_not_success() -> None:
+    """写后复核 3 轮都确认不了自己的键：_save 返回 False、不轮换、保留 dirty/错误。
+
+    修复前 3 轮复核都没命中时仍 `last_error=""` 且视为成功，`_rotate_if_needed`
+    据此换新分库；被并发覆盖的那批记录既不在新分库、也不再被旧分库重写 —— 永久丢。
+    """
+    from xtc_qq_bridge.msg_log import MessageLog
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "m.json"
+        ml = MessageLog(path=str(p), cap=0, shard_size=3)
+        ml.append("xtc", "张三", "m0")
+        ml.flush()
+        # 用磁盘上真实的 m0 当“旧快照”：签名必须一致，否则合并时会多出一条重复 m0
+        stale = (Path(d) / "m-0001.json").read_bytes()
+
+        real_read = pathlib.Path.read_bytes
+
+        def stale_read(self):
+            if self.name == "m-0001.json":
+                return stale              # 复核永远读不到本次写入的新条目
+            return real_read(self)
+
+        pathlib.Path.read_bytes = stale_read
+        try:
+            ml.append("xtc", "张三", "m1")
+            ml.append("xtc", "张三", "m2")
+            ml.append("xtc", "张三", "m3")    # 写满 -> 落盘 + 复核 -> 轮换
+            check("未确认：_save 返回 False", ml._save() is False, "被当成写成功")
+            check("未确认：不轮换", ml._current.name == "m-0001.json", ml._current.name)
+            check("未确认：保留脏标记以便下轮重试", ml._dirty is True, "dirty 被清掉")
+            check("未确认：last_error 非空且可诊断",
+                  bool(ml.last_error) and "复核" in ml.last_error, ml.last_error)
+            check("未确认：没有建出新分库",
+                  [f.name for f in ml._shard_files()] == ["m-0001.json"],
+                  str([f.name for f in ml._shard_files()]))
+        finally:
+            pathlib.Path.read_bytes = real_read
+        ml.append("xtc", "张三", "m4")        # 恢复后：先落盘再轮换
+        ml.flush()
+        # read_shards=2：恢复后的 append 可能按节流窗口决定是否先轮换，两种路径下
+        # 分库分布不同，但都必须能读回全部五条。
+        ml2 = MessageLog(path=str(p), cap=0, shard_size=3, read_shards=2)
+        got = _texts(ml2.recent(20))
+        check("未确认恢复后：五条消息一条不少", got == [f"m{i}" for i in range(5)], str(got))
 
 
 # ---------------------------------------------------------------- D6
