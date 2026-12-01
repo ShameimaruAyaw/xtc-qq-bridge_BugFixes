@@ -50,11 +50,54 @@ class CommandMixin:
             except Exception:  # noqa: BLE001 写盘失败不影响运行
                 pass
 
-    def _cmd_text_handled(self, side: str, text: str, time_label: str) -> bool:
-        """这条命令（同侧同文本同标签）是否已经处理过——用于轮询时跳过重复触发。"""
+    def _cmd_effective_label(self, side: str, text: str, time_label: str) -> str:
+        """命令身份的**有效**时间标签：本次读不到时沿用最近一次非空标签（B5）。
+
+        机制：命令身份是 (侧, 文本, 时间标签)，标签来自 App **当前屏可见**的日期节点
+        （`xiaotiancai/chat.py` 的 `_group_label_for_bubble`）。列表一滚动、组首那个
+        日期节点滚出屏幕，同一条命令的标签就从 "16:18" 变成 ""，身份随之变化 ——
+        `_cmd_text_handled` / `_cmd_done` 都认不出，同一条命令会被再执行一次
+        （用户实测：一次输入 /小天才 帮助，帮助列表回了两遍）。
+
+        语义（有意约定）：
+        * 标签非空 -> 更新缓存并作为身份；
+        * 标签为空 -> 用缓存里 15 分钟内的最近非空标签（新时间组到来时标签不同，
+          仍会执行一次 —— 不会被过度去重）；
+        * **从头到尾读不到标签**（缓存里也没有）时身份为空，同组相同命令只执行一次：
+          宁可不重复执行，也不要每隔 2 秒把同一条命令重跑一遍。
+        * TTL 15 分钟：隔了很久的同一文本更可能是用户重新输入的一条命令，不能
+          无限沿用旧标签把它当成"已执行"。
+        """
         key = (side, (text or "").strip())
         label = (time_label or "").strip()
+        now = time.monotonic()
         with self._cmd_lock:
+            memo = self._cmd_label_memo
+            ttl = float(getattr(self, "_cmd_label_memo_ttl", 900.0))
+            cap = max(1, int(getattr(self, "_cmd_label_memo_cap", 200)))
+            if label:
+                # 先删再插：让"刚用过的标签"排到最新位置，修剪时不会优先被淘汰
+                memo.pop(key, None)
+                memo[key] = (label, now)
+                while len(memo) > cap:
+                    memo.pop(next(iter(memo)))
+                return label
+            hit = memo.get(key)
+            if hit is not None and now - hit[1] <= ttl:
+                return hit[0]
+            return ""
+
+    def _cmd_text_handled(self, side: str, text: str, time_label: str) -> bool:
+        """这条命令（同侧同文本同有效标签）是否已经处理过——轮询时跳过重复触发。"""
+        key = (side, (text or "").strip())
+        label = self._cmd_effective_label(side, text, time_label)
+        with self._cmd_lock:
+            # 失败退避窗口内也当作"已处理"：否则轮询会每 2 秒打印一次"收到命令"
+            # 却入不了队（`_maybe_xtc_cmd` 会挡掉），日志被刷满。退避到期后这里
+            # 重新返回 False，命令自然重试（A6）。
+            rec = self._cmd_retries.get(key)
+            if rec and time.monotonic() < float(rec.get("next") or 0.0):
+                return True
             if self._cmd_seen_text.get(key) == label:
                 return True
             return (side, (text or "").strip(), label) in self._cmd_done
@@ -64,14 +107,19 @@ class CommandMixin:
 
         三层去重，彻底解决"同一条命令被反复执行/反复回复"：
         - pending：已入队未完成 -> 不再重复入队；
-        - done（持久化）：身份相同（侧+文本+时间标签）-> 不再执行，重启也不重复；
-        - **seen_text（会话级）**：同一侧的同一条命令文本，只要 App 时间标签没变，
+        - done（持久化）：身份相同（侧+文本+有效时间标签）-> 不再执行，重启也不重复；
+        - **seen_text（会话级）**：同一侧的同一条命令文本，只要有效时间标签没变，
           就不再处理（含"桥接自己发出去的回复/结果"被读回的情况）。
           标签变了说明是用户新输入的一条（哪怕文本一样），仍会执行。
+        `_cmd_effective_label` 负责把"日期节点滚出屏幕导致标签为空"折叠回上一次的
+        非空标签，否则同一条命令会因身份跳变被再执行一次（B5）。
         """
-        label = (time_label or "").strip()
+        label = self._cmd_effective_label(side, text, time_label)
         key = (side, text)
         with self._cmd_lock:
+            rec = self._cmd_retries.get(key)
+            if rec and time.monotonic() < float(rec.get("next") or 0.0):
+                return                       # 失败退避中：本轮不重试
             if text in self._cmd_pending:
                 # 仍在队列里/正在执行：同一次输入不重复入队；
                 # 若是用户新发的一条（标签变了），把标签更新为新值，
@@ -286,11 +334,15 @@ class CommandMixin:
             self._log("error", "回复小天才需要 config.yaml -> target.xtc_contact")
             return False
         with self._op_lock:
-            if not self.xtc.is_in_chat():
-                self.xtc.dismiss_blockers()
-                if not self.xtc.open_chat(contact):
-                    self._log("error", "命令结果写入失败：无法进入小天才聊天窗口")
-                    return False
+            # **无条件**调用 open_chat（它自带标题校验）。`is_in_chat()` 只说明
+            # "停在某个人的聊天窗口"，App 停在「奶奶」聊天里时旧实现会认为已经就位，
+            # 把命令结果直接写进**别人的会话**（B3 的遗留入口）。进不去目标聊天就
+            # 明确失败返回 False（调用方据此不写 done、留在队列里重试）。
+            self.xtc.dismiss_blockers()
+            if not self.xtc.open_chat(contact):
+                self._log("error", "命令结果写入失败：无法进入小天才聊天窗口"
+                                   f"（目标={contact!r}）")
+                return False
             self.echo.mark(msg)  # 本桥发出的消息，防止（理论上）被读回
             try:
                 ok = self.xtc.send_message(msg)

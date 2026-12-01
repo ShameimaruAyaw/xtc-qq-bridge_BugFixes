@@ -36,6 +36,66 @@ class HistoryMixin:
         self._job_queue.put(("history_media", str(code or "").strip(), request_id or ""))
         return "queued"
 
+    # "这张图已经成功发出去过"标记的有效期（秒）。比命令重试的退避窗口长得多，
+    # 足以覆盖一次失败重试；同时又足够短，用户过一会儿再执行一次"查看图片"
+    # 仍会真的重发（而不是被旧标记吞掉）。
+    _HISTORY_MEDIA_SENT_TTL = 600.0
+
+    def _history_media_sent_recent(self, code: str) -> bool:
+        """这张图是不是**刚发成功、但整条命令还没回执完成**（重试时只补回执）。
+
+        为什么需要（A6 遗留）：`_do_history_media_job` 先发图再回执，回执失败时整个
+        job 返回 False -> 命令重试 -> 又从头执行一遍 -> **整张图再发一次**。
+        图片本体很少"发失败"，真正会失败的是回执（小天才聊天进不去 / 插件掉线）。
+        所以标记的语义是"图已发出、**回执还欠着**"：
+        * 回执成功 -> 标记清掉（用户之后再执行一次"查看图片"仍会真的重发图）；
+        * 回执失败 -> 标记保留，下次重试跳过发图、只补回执；
+        * 图本身没发成功 -> 不记标记，重试仍要发图（行为不变）。
+        """
+        code = str(code or "").strip()
+        if not code:
+            return False
+        memo = getattr(self, "_history_media_sent", None)
+        if not memo:
+            return False
+        rec = memo.get(code)
+        if not isinstance(rec, dict) or not rec.get("reply_pending"):
+            return False
+        if time.monotonic() - float(rec.get("ts") or 0.0) > self._HISTORY_MEDIA_SENT_TTL:
+            memo.pop(code, None)
+            return False
+        return True
+
+    def _history_media_sent_mark(self, code: str) -> None:
+        """记下"这张图已发出、回执未完成"（带上限淘汰，避免长期运行无限增长）。
+
+        同一个编码重复标记时保留**第一次**的时间戳：TTL 从"图真正发出去"算起，
+        不会因为重试次数多而被无限延长。
+        """
+        code = str(code or "").strip()
+        if not code:
+            return
+        memo = getattr(self, "_history_media_sent", None)
+        if memo is None:
+            memo = self._history_media_sent = {}
+        old = memo.pop(code, None)
+        now = time.monotonic()
+        ts = now
+        if isinstance(old, dict):
+            prev = float(old.get("ts") or 0.0)
+            if now - prev <= self._HISTORY_MEDIA_SENT_TTL:
+                ts = prev
+        memo[code] = {"ts": ts, "reply_pending": True}
+        if len(memo) > 200:
+            for old_code in list(memo)[:len(memo) - 200]:
+                memo.pop(old_code, None)
+
+    def _history_media_sent_clear(self, code: str) -> None:
+        """整条"查看图片"完成了（图 + 回执都成功）：清标记，避免吞掉下一次新请求。"""
+        memo = getattr(self, "_history_media_sent", None)
+        if memo:
+            memo.pop(str(code or "").strip(), None)
+
     def _do_history_media_job(self, code: str, request_id: str = "") -> bool:
         """工作线程内：查出历史图片并回发 QQ / 写回小天才聊天。
 
@@ -69,14 +129,29 @@ class HistoryMixin:
         body = self._typed_body(text, kind)
         nickname = self._display_name(entry.get("sender") or "")
         caption = f"[{when}] [{nickname}] {body}" if when else f"[{nickname}] {body}"
-        ok = self._resend_history_media(data, caption, kind)
+        # 身份用**库里解析出来的完整编码**（用户可能只写了前缀），这样两次重试
+        # 指向的一定是同一张图。
+        media_code = str(entry.get("media") or code or "").strip()
+        if self._history_media_sent_recent(media_code):
+            # 上一次重试已经成功发过图，只是回执失败：本次只补回执，**不再发整张图**。
+            self._log("info", f"[查看图片] 这张图刚刚已发出，本次只补回执: #{code}")
+            ok = True
+        else:
+            ok = self._resend_history_media(data, caption, kind)
+            if ok:
+                self._history_media_sent_mark(media_code)
         if ok:
             reply = f"已重新发送历史图片：{caption}（#{code}）"
             self._log("info", f"[查看图片] 已重发 {caption}（{len(data)} 字节）")
         else:
             reply = f"查看图片失败：发送到 QQ 未成功（检查插件/NapCat 是否在线） #{code}"
             self._log("error", f"[查看图片] 发送失败: {caption}")
-        return self._reply_history_media_result(reply, request_id)
+        done = self._reply_history_media_result(reply, request_id)
+        if ok and done:
+            # 图与回执都成功 = 这条命令真正完成：清标记，这样用户以后再执行一次
+            # "查看图片" 仍会把图真的发出来（不会被旧标记当成"已发过"吞掉）。
+            self._history_media_sent_clear(media_code)
+        return done
 
     def _resend_history_media(self, data: bytes, caption: str, kind: str) -> bool:
         """把历史图片发到配置的 QQ 目标（任一目标成功即算成功）。"""

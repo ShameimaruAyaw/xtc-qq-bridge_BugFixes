@@ -380,6 +380,90 @@ def test_b3_open_chat_verifies_title() -> None:
     check("标题为空：导航后标题正确", xtc4.chat_title() == "童武洋", xtc4.chat_title())
 
 
+# ---------------------------------------------------------------- B3（续）：严格标题匹配
+def test_b3_2_chat_title_strict_match() -> None:
+    """`_chat_matches_contact` 必须**严格相等**：不能再把「奶奶家」当成「奶奶」。
+
+    旧实现用「长度≥2 且互相包含」：`奶奶`/`奶奶家`、`小宝`/`小宝的妈妈` 都会命中，
+    于是停在别人的聊天里也会被当成目标聊天（B3 的隐私泄漏）。这里同时保护两点：
+    * 角色括号后缀（（家长）/(家长)）允许剥掉再比；
+    * 其它括号后缀（如（1班）/（2班））**不能**被剥掉，避免又变成"包含式"。
+    """
+    xtc = make_xtc(FakeAdb(), {"interaction_delay": 0.01})
+
+    def matches(title: str, contact: str) -> bool:
+        return xtc._chat_matches_contact(contact, ET.fromstring(chat_page_xml(title)))
+
+    check("精确相同 -> True", matches("童武洋", "童武洋") is True)
+    check("奶奶 vs 奶奶家 -> False", matches("奶奶家", "奶奶") is False)
+    check("奶奶家 vs 奶奶（反过来） -> False", matches("奶奶", "奶奶家") is False)
+    check("小宝 vs 小宝的妈妈 -> False", matches("小宝的妈妈", "小宝") is False)
+    check("小宝的妈妈 vs 小宝（反过来） -> False", matches("小宝", "小宝的妈妈") is False)
+    check("童武洋 vs 童武洋（家长） -> True", matches("童武洋（家长）", "童武洋") is True)
+    check("童武洋 vs 童武洋(家长)（半角） -> True", matches("童武洋(家长)", "童武洋") is True)
+    check("配置带（家长）、标题不带 -> True", matches("童武洋", "童武洋（家长）") is True)
+    check("标题带首尾空白 -> True", matches("  童武洋  ", "童武洋") is True)
+    check("同名不同班级不会被当成同一人",
+          matches("小宝（2班）", "小宝（1班）") is False)
+    check("配置与标题都是小宝（1班） -> True", matches("小宝（1班）", "小宝（1班）") is True)
+    check("标题读不到 -> False", matches("", "童武洋") is False)
+
+    # `_name_matches`（消息列表行匹配）保持原语义：行名写法差异仍按包含式容错
+    check("_name_matches 保持原语义（行匹配不受影响）",
+          xtc._name_matches("小宝的妈妈", ["小宝"]) is True)
+
+
+# ---------------------------------------------------------------- B3（续）：不在聊天页点节点
+def wrong_chat_with_mention_xml(title: str = "奶奶",
+                                mention: str = "童武洋明天来") -> str:
+    """别人的聊天页：气泡正文里恰好提到目标联系人名（text_contains 会误命中）。"""
+    nodes = n(text=title, desc=f"和{title}的聊天",
+              rid="com.xtc.watch:id/tv_titleBar_title", bounds="[380,40][700,90]")
+    nodes += n(text=mention, desc=f"奶奶发的消息,{mention}",
+               rid="com.xtc.watch:id/chat_msg_item_content",
+               clickable="true", bounds="[60,1200][800,1260]")
+    nodes += n(cls="android.widget.EditText", text="\xa0发送文字",
+               rid="com.xtc.watch:id/et_chat_text_content",
+               bounds="[40,1700][900,1800]", focusable="true")
+    nodes += n(text="发送", rid="com.xtc.watch:id/tv_send_view",
+               bounds="[920,1700][1000,1800]")
+    return node_xml(nodes)
+
+
+class StuckWrongChatAdb(FakeAdb):
+    """点联系人后进了别人的聊天，且返回键被界面吞掉（一直停在聊天页）。
+
+    复现 B3 的第二个口子：`open_chat` 的等待循环在"标题不符、仍在聊天页"时
+    仍会去 `_find_contact_node`，而它的 `text_contains` 兜底会命中**气泡**
+    （气泡正文里提到了目标联系人名），于是把气泡当联系人点了。
+    """
+
+    def __init__(self):
+        super().__init__(message_list_xml(), "com.xtc.watch/.MainActivity")
+
+    def tap_element(self, node) -> None:
+        self.calls.append(f"tap {node.get('text')} {node.get('bounds')}")
+        if node.get("text") == "童武洋":
+            self.xml = wrong_chat_with_mention_xml()
+            self.focus = CHAT_FOCUS
+
+    def keyevent(self, code: int) -> None:
+        self.calls.append(f"keyevent {code}")     # 返回键无效：界面一直是聊天页
+
+
+def test_b3_3_open_chat_never_taps_bubbles() -> None:
+    """聊天页上无法返回消息列表时，open_chat 不能点任何节点（尤其不能点气泡）。"""
+    adb = StuckWrongChatAdb()
+    xtc = make_xtc(adb, {"interaction_delay": 0.05})
+    ok = xtc.open_chat("童武洋")
+
+    check("误入别人聊天且退不回去 -> open_chat 返回 False", ok is False, str(ok))
+    check("没有把气泡当成联系人点开",
+          not any(c.startswith("tap 童武洋明天来") for c in adb.calls), str(adb.calls))
+    check("尝试过返回消息列表（keyevent 4）", "keyevent 4" in adb.calls, str(adb.calls))
+    check("界面仍停在原来的聊天（标题=奶奶）", xtc.chat_title() == "奶奶", xtc.chat_title())
+
+
 # ------------------------------------------------------------------ B4
 def sms_login_xml(with_extra: bool = False) -> str:
     nodes = n(cls="android.widget.EditText", hint="请输入手机号",
@@ -449,12 +533,18 @@ def test_b4_sms_page_not_account_page() -> None:
 
 
 # ------------------------------------------------------------------ B5
-def command_group_xml(texts: list[str], label: str = "16:18") -> str:
-    """一个时间组：组首上方一个日期标签，组内多条"自己发的"命令气泡。"""
+def command_group_xml(texts: list[str], label: str | None = "16:18") -> str:
+    """一个时间组：组首上方一个日期标签，组内多条"自己发的"命令气泡。
+
+    label=None 表示**日期节点整块消失**（滚出屏幕 / 压缩 dump 不含它）：
+    这正是 B5 遗留的形状 —— 命令身份从 "16:18" 变成 ""，旧去重认不出、会重跑。
+    """
     y = 200
-    nodes = n(text=label, rid="com.xtc.watch:id/tv_chat_msg_item_date",
-              bounds=f"[500,{y}][560,{y + 25}]")
-    y += 40
+    nodes = ""
+    if label:
+        nodes += n(text=label, rid="com.xtc.watch:id/tv_chat_msg_item_date",
+                   bounds=f"[500,{y}][560,{y + 25}]")
+        y += 40
     for t in texts:
         nodes += n(text=t, desc=f"你发的消息,{t}",
                    rid="com.xtc.watch:id/chat_msg_item_content",
@@ -522,6 +612,22 @@ def test_b5_group_command_identity_stable() -> None:
         ET.fromstring(command_group_xml([cmd], label="16:25")))
     fifth = _run_command_poll(new_group, seen)
     check("新时间组允许再次执行（不过度去重）", fifth == 1, str(new_group))
+
+    # ④ 日期节点**整块消失**（滚出屏幕 / 压缩 dump 不含它）：标签变成空串。
+    #    这一步在旧测试里缺失（"组首滚出仍带标签"是恒真的）。身份从 "16:18" 变成 ""
+    #    就是 B5 遗留缺陷的根源；桥接侧靠 `_cmd_effective_label` 的会话缓存兜住
+    #    （见 tests/test_rc4_bridge.py 的 test_b5_cmd_identity_uses_last_nonempty_label）。
+    gone = xtc._own_texts_in_chat(
+        ET.fromstring(command_group_xml([cmd, cmd], label=None)))
+    check("日期节点消失时组标签为空（身份会跳变，需要有效标签缓存）",
+          [lbl for _, lbl in gone] == ["", ""], str(gone))
+
+    # ⑤ 整屏都没有日期节点：同一批命令的身份恒为空（稳定但"无标签"）
+    seen2: set = set()
+    g1 = _run_command_poll(gone, seen2)
+    g2 = _run_command_poll(gone, seen2)
+    check("标签恒空时同一批命令仍只执行一次（空身份也稳定）",
+          g1 == 1 and g2 == 0, f"g1={g1} g2={g2}")
 
 
 # ------------------------------------------------------------------ B6

@@ -11,6 +11,15 @@ def _norm_name(text: str) -> str:
     return re.sub(r"[\s\u3000]+", "", (text or "")).casefold()
 
 
+# 聊天标题里允许出现、且**不参与**名字比较的括号后缀（角色说明，如「童武洋（家长）」）。
+# 为什么只认这几个而不是无脑剥掉所有括号：无脑剥会把「小宝（1班）」和「小宝（2班）」
+# 当成同一个人 —— 那正是 B3 要避免的"把消息读给/发给别人"，只是换了个入口回来。
+_TITLE_ROLE_SUFFIXES = frozenset({
+    "家长", "家长端", "爸爸", "妈妈", "父亲", "母亲", "爷爷", "奶奶",
+    "外公", "外婆", "姥爷", "姥姥", "监护人",
+})
+
+
 class ChatMixin:
     """聊天相关：打开会话、联系人查找、读取消息、历史与命令轮询"""
 
@@ -148,10 +157,19 @@ class ChatMixin:
                                      "打开聊天失败：" + self.last_open_reason)
                 return False
             # 消息列表通常就是首页（"微聊"）：先在当前页找，找不到再切 Tab / 滑动查找
+            # 注意：走到这里必须**确实不在聊天页**（上面已判过）。这一层是显式闸门：
+            # 聊天页里绝不能进入下面的 `_find_contact_node`（text_contains 兜底会命中气泡）。
+            if not self._can_click_contact(root):
+                self.last_open_reason = ("当前仍像聊天页（离开失败/界面切换中），"
+                                         "不在聊天页里找/点联系人")
+                self._warn_throttled("open_chat_still_in_chat",
+                                     "打开聊天失败：" + self.last_open_reason)
+                return False
             node = self._find_contact_node(root, contact)
             if node is None:
                 root = self._switch_to_message_tab(root) or root
-                node = self._find_contact_node(root, contact)
+                if self._can_click_contact(root):
+                    node = self._find_contact_node(root, contact)
             if node is None and self.looks_like_message_list(root):
                 # 联系人可能在屏幕外：列表页才滑动（避免在别的页面误滑）
                 node, _visible = self._scroll_find_contact(contact, root)
@@ -179,6 +197,7 @@ class ChatMixin:
             # return True，点错行/联系人重名时会停在别人的聊天里。
             deadline = time.time() + 12
             reclick = 0
+            mismatch = 0
             while time.time() < deadline:
                 if self.is_in_chat():
                     cur = self._dump_with_retry(1)
@@ -193,19 +212,33 @@ class ChatMixin:
                     if self._chat_matches_contact(contact, cur):
                         return True
                     # 标题不是目标：可能点错了行，或界面还在切换；继续等下一轮
+                    mismatch += 1
                     self.log("warning", f"已进入聊天页但标题={title!r} 与目标 {contact!r} 不符，"
                                         "继续等待/重试")
+                    if mismatch >= 2:
+                        # 连续两轮都是别人的聊天：先退回消息列表重新点。退不回去就
+                        # 明确失败 —— **绝不能**停在聊天页里找/点联系人（气泡会被
+                        # text_contains 兜底命中并 tap，等于在别人的聊天里乱点，B3）。
+                        back_root = self._back_to_message_list()
+                        if back_root is None:
+                            self.log("warning", f"标题={title!r} 不是目标联系人，"
+                                                "且无法返回消息列表，放弃本轮（不点任何节点）")
+                            return False
+                        mismatch = 0
                 act = self.current_activity()
-                if (not act.startswith(self.package)) or "WatchMsg" in act or reclick < 2:
+                if ((not act.startswith(self.package)) or "WatchMsg" in act) and reclick < 2:
                     if self._dismiss_blockers():
                         time.sleep(0.5)
-                    if reclick < 2:
-                        root = self._dump_with_retry(1)   # 无法读取不影响本轮继续等待
-                        if root is not None:
-                            node = self._find_contact_node(root, contact)
-                            if node is not None:
-                                self.adb.tap_element(node)   # 弹窗关掉后重新点联系人
-                        reclick += 1
+                if reclick < 2:
+                    root = self._dump_with_retry(1)   # 无法读取不影响本轮继续等待
+                    # 只有确认已离开聊天页才允许找/点联系人（见 `_can_click_contact`）
+                    if root is not None and self._can_click_contact(root):
+                        node = self._find_contact_node(root, contact)
+                        if node is not None:
+                            self.adb.tap_element(node)   # 弹窗关掉后重新点联系人
+                    else:
+                        self.log("debug", "仍在聊天页（标题不符/界面切换中），本轮不点任何节点")
+                    reclick += 1
                 time.sleep(0.8)
             self.log("warning", f"点击联系人 {contact} 后未检测到目标聊天窗口（可能 App 界面有弹窗）")
             return False
@@ -215,12 +248,14 @@ class ChatMixin:
 
 
     def _chat_matches_contact(self, contact: str, root: ET.Element | None = None) -> bool:
-        """当前聊天标题是不是目标联系人（缺陷 B3 的判定）。
+        """当前聊天标题是不是目标联系人（缺陷 B3 的判定，**严格相等**）。
 
-        标题可能带后缀或与配置写法有差异（例如配置「童武洋(爸爸)」、界面显示
-        「童武洋」或「童武洋（家长）」），所以用 `_name_matches` 的包含式比较
-        （双方都不太短时允许互相包含），口径与 bridge/reverse.py 的
-        `_blind_send_allowed` 一致。
+        为什么不再用 `_name_matches` 的"长度≥2 且互相包含"：那个口径是给**消息列表行**
+        用的（行名可能带"（家长）"之类后缀、不同机型写法有差异），拿来做聊天标题判定
+        太宽 —— `奶奶` 与 `奶奶家`、`小宝` 与 `小宝的妈妈` 都会被判成同一个人，
+        于是桥接会把别人聊天里的消息当孩子消息读走/发出（B3 的隐私泄漏）。
+        现在双方归一（去首尾空白、全/半角括号统一、压缩空格）后必须**相等**；
+        只有「（家长）」这类**角色括号后缀**允许剥掉再比（见 `_TITLE_ROLE_SUFFIXES`）。
 
         标题读不到（空）时**一律返回 False**：调用方把它当成"不是目标"，
         宁可多导航一次，也不冒险把消息读/发到当前打开的人。进入目标聊天后的
@@ -229,7 +264,50 @@ class ChatMixin:
         title = (self.chat_title(root) or "").strip()
         if not title:
             return False
-        return self._name_matches(title, self._contact_candidates(contact))
+        want = self._title_key(title)
+        if not want:
+            return False
+        return any(self._title_key(c) == want
+                   for c in self._contact_candidates(contact))
+
+    @classmethod
+    def _title_key(cls, text: str) -> str:
+        """标题/联系人名用于**严格比较**的归一化 key。
+
+        归一：去首尾空白 -> 全角括号统一成半角 -> 压缩连续空白（含全角空格）为一个
+        空格 -> 剥掉「（家长）」这类角色括号后缀。之后**只做相等比较**，
+        不再有任何"互相包含"的放宽。
+        """
+        s = (text or "").strip()
+        # 全角括号/方括号统一成半角：界面写「童武洋（家长）」、配置写「童武洋(家长)」
+        # 时两边要能比得上（反过来也一样）。
+        for a, b in (("（", "("), ("）", ")"), ("［", "["), ("］", "]"),
+                     ("【", "["), ("】", "]")):
+            s = s.replace(a, b)
+        s = re.sub(r"[\s\u3000]+", " ", s).strip()
+        if not s:
+            return ""
+        m = re.match(r"^(?P<head>.*?)\s*[\(\[]\s*(?P<tag>[^\)\]]{1,8})\s*[\)\]]$", s)
+        if m and m.group("tag").strip() in _TITLE_ROLE_SUFFIXES:
+            head = m.group("head").strip()
+            if head:
+                return head
+        return s
+
+    def _can_click_contact(self, root: ET.Element | None) -> bool:
+        """现在能不能去消息列表里"找/点联系人"：必须先确认**已经离开聊天页**。
+
+        为什么：`_find_contact_node` 的最后一层兜底是 `text_contains` —— 在聊天页里
+        它会命中**消息气泡**（气泡正文里恰好提到目标联系人名，例如"童武洋明天来"），
+        一点就把气泡当联系人（点开图片/进错页面/在别人聊天里乱点）。只有
+        `looks_like_chat_page` 为 False（确认已离开聊天页）才允许找联系人、点联系人；
+        否则本轮不点任何东西，由调用方按失败处理。
+        """
+        if root is None:
+            return False
+        if self.looks_like_chat_page(root):
+            return False
+        return True
 
     def _in_target_chat(self, contact: str) -> bool:
         """当前是否已在**目标联系人**的聊天页（open_chat 的快路径）。"""
