@@ -18,6 +18,15 @@ __all__ = ["label_epoch", "abs_label", "ABS_FORMAT"]
 # 绝对标签的统一格式（身份/显示都以它为准）
 ABS_FORMAT = "%m-%d %H:%M"
 
+# 裸 `HH:MM` 标签的“未来”容差：设备时钟可能比本机快几分钟（实测快 3 分钟），
+# 这段偏差内的标签仍按**今天**算，不能当成“昨天”。
+_FUTURE_TOLERANCE = timedelta(minutes=15)
+# 回退一天的判据：只有标签“接近一整天都在未来”才说明它是 App 跨零点后仍画着的
+# 昨天分组标签（实测 00:05 还显示 16:23）。中等超前（15 分钟~12 小时）仍按今天：
+# 真正的未来消息不存在，而这种偏差更可能是设备时钟不准，按昨天处理会把实时消息
+# 误判成十几小时前的旧消息并永久记入历史。
+_ROLLBACK_THRESHOLD = timedelta(hours=12)
+
 
 def label_epoch(time_label: str, now: datetime | None = None) -> float | None:
     """把 App 时间标签解析成时间戳；解析不出来返回 None。
@@ -57,12 +66,14 @@ def label_epoch(time_label: str, now: datetime | None = None) -> float | None:
                              second=0, microsecond=0)
         except ValueError:      # 25:99 这类脏标签（UI 文本可能被截断/误读）
             return None
-        if dt > now + timedelta(minutes=2):
-            # 只有时分、却落在**未来**：那只能是**昨天**那条 —— App 的分组标签跨零点后
-            # 还画着旧样子（实测 10-15 16:23 的表情在 10-16 00:00 又出现一次，
-            # 被算成"今天 16:23"：身份变了 -> 重复转发，时间也标错一天）。
-            # 消息不可能来自未来，所以这里一律回退一天。
-            dt -= timedelta(days=1)
+        if dt > now + _FUTURE_TOLERANCE:
+            if dt - now > _ROLLBACK_THRESHOLD:
+                # 只有时分、却“接近一整天”落在未来：那只能是**昨天**那条 —— App 的分组
+                # 标签跨零点后还画着旧样子（实测 10-15 16:23 的表情在 10-16 00:00 又出现
+                # 一次，被算成"今天 16:23"：身份变了 -> 重复转发，时间也标错一天）。
+                dt -= timedelta(days=1)
+            # 容差内（设备时钟略快）以及中等超前都按今天：保留 dt，不把实时消息
+            # 误判成昨天。偏差只有几分钟时 `_label_age` 会夹到 0，不会触发超龄跳过。
         return dt.timestamp()
     m = re.fullmatch(r"(昨天|前天)\s*(\d{1,2}):(\d{2})", label)
     if m:

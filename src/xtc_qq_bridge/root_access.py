@@ -20,9 +20,16 @@ from __future__ import annotations
 import base64
 import shlex
 import threading
+import time
 from pathlib import Path
 
 DEFAULT_SU = "su -c"
+
+# 探测失败后的重试间隔（秒）。启动时 `su -c id` 失败的原因经常是暂时性的：
+# Magisk 授权框还没点、锁屏、ADB 刚连上还没就绪。若把 False 永久缓存，整场运行
+# 都不会再读 `/data/data/<pkg>`（原图搜索少一路来源）。因此只永久缓存 True，
+# False 到期后下次 available() 自动重探；间隔取 60 秒，避免每次轮询都跑一次 su。
+_FAIL_RETRY_INTERVAL = 60.0
 
 
 class RootAccess:
@@ -39,6 +46,8 @@ class RootAccess:
         except (TypeError, ValueError):
             self.timeout = 30.0
         self._available: bool | None = None
+        # 失败结果的过期时刻（time.monotonic()）；成功结果不设过期。
+        self._retry_at = 0.0
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------------ 基础
@@ -48,12 +57,20 @@ class RootAccess:
         getattr(self.logger, level, self.logger.info)(msg)
 
     def available(self, refresh: bool = False) -> bool:
-        """`su` 是否真的能拿到 root（结果缓存；refresh=True 重新探测）。"""
+        """`su` 是否真的能拿到 root（结果缓存；refresh=True 重新探测）。
+
+        缓存策略：True 永久缓存（root 一旦可用，整个进程生命周期内基本不会变）；
+        False 只缓存 `_FAIL_RETRY_INTERVAL` 秒 —— 失败常常是 Magisk 授权框还没点、
+        锁屏、ADB 刚连上等暂时状态，永久缓存会让配置好的 root 整场失效。
+        """
         if not self.enabled or self.adb is None:
             return False
         with self._lock:
             if self._available is not None and not refresh:
-                return self._available
+                if self._available:
+                    return True
+                if time.monotonic() < self._retry_at:
+                    return False        # 失败结果还在 TTL 内：不重复探测/告警
             ok = False
             try:
                 out = self.adb.shell(f"{self.su} 'id'", timeout=self.timeout) or ""
@@ -62,10 +79,13 @@ class RootAccess:
                 self._log("debug", f"root 探测失败: {e}")
             self._available = ok
             if ok:
+                self._retry_at = 0.0
                 self._log("info", "[root] 已获得 root 权限，可读取 App 私有目录")
             else:
+                # 到期后重探；告警同样按 TTL 节制（不会每次轮询都刷一条）。
+                self._retry_at = time.monotonic() + _FAIL_RETRY_INTERVAL
                 self._log("warning", "[root] 配置了 root.enabled，但 `su` 不可用（未授权/未 root），"
-                                     "已自动退回普通权限")
+                                     "已自动退回普通权限；稍后会自动重试")
             return ok
 
     def shell(self, cmd: str, timeout: float | None = None) -> str:
