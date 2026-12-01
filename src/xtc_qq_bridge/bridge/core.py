@@ -137,6 +137,9 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
         self._notify_seen: dict[str, float] = {}   # 通知去重：文本 -> 上次发送时刻
         self._log_seen: dict[str, float] = {}      # 日志去重：key -> 上次打印时刻
         self._poll_fail_streak = 0        # 连续"无法读取消息"的轮数（触发界面自愈）
+        # 本轮轮询是否停在"不是目标联系人"的聊天里（缺陷 B3 的轮询侧守卫）：
+        # 为 True 时本轮不读消息、不跑补发，并按冷却尝试导航回目标聊天。
+        self._poll_chat_wrong = False
         self._last_state = ""             # 上一次判定的 App 状态（用于"状态变化才记日志"）
         # 漏消息补发（从最新往回走、撞库即停）：弹窗挡住/界面无法读取期间到达的、
         # 以及启动前积压在聊天里的消息，都会按时间顺序补齐
@@ -523,6 +526,7 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
                     state, root = self.xtc.app_state_with_root(2)
                     self._log_state(state)
                     xtc_contact = (self.cfg.get("target") or {}).get("xtc_contact", "")
+                    self._poll_chat_wrong = False
                     if state == self.xtc.STATE_CHAT:
                         # 记下"最近一次确认过就在聊天页"（含标题），"预输入"快发据此放行
                         self._chat_ok_ts = time.monotonic()
@@ -531,9 +535,38 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
                         # 若在补发之前就刷成现在，恢复后的第一轮 gap≈0，放宽永远不生效，
                         # 中断超过 catchup_max_age 的积压会被当成"太旧"跳过并写进历史，
                         # 此后再也补不回来（A2）。它必须等补发跑完再刷新（见下面）。
-                        self._chat_ok_title = self.xtc.chat_title(root)
-                        contact, text, time_label, own_text, own_recent = \
-                            self.xtc.get_latest_message(root)
+                        chat_title = self.xtc.chat_title(root)
+                        self._chat_ok_title = chat_title
+                        # 缺陷 B3 的**轮询侧**守卫：`open_chat` 已经会校验聊天标题，但轮询
+                        # 在"已经在聊天页"时根本不会再调它 —— 用户手动切到别人的聊天
+                        # （或上次导航点错）后，桥接会把别人的消息当成孩子的消息转发，
+                        # 甚至会读到并转发隐私内容。标题读得到且与目标不符时：本轮不读
+                        # 消息、不跑补发，并按冷却尝试导航回目标联系人。标题读不到时保持
+                        # 原行为（继续读），避免某些 UI 版本标题节点缺失导致转发整体停摆。
+                        # IM 直连实现没有界面与该方法，`getattr` 取不到时不做这项校验。
+                        _matcher = getattr(self.xtc, "_chat_matches_contact", None)
+                        if (xtc_contact and chat_title and callable(_matcher)
+                                and not _matcher(xtc_contact, root)):
+                            self._poll_chat_wrong = True
+                            self._log_once(
+                                f"poll_wrong_chat:{chat_title[:16]}",
+                                f"当前聊天是 {chat_title!r}，不是目标联系人"
+                                f" {xtc_contact!r}；本轮不读消息，尝试回到目标聊天",
+                                interval=300)
+                            cooldown = 30.0 if self._poll_fail_streak < 5 else 5.0
+                            if time.monotonic() - self._last_chat_open >= cooldown:
+                                self._last_chat_open = time.monotonic()
+                                if not self.xtc.open_chat(xtc_contact):
+                                    reason = self.xtc.last_open_reason or "未知原因"
+                                    self._log_once(f"poll_open_chat:{reason[:24]}",
+                                                   f"回到目标聊天失败：{reason}",
+                                                   interval=300)
+                        if self._poll_chat_wrong:
+                            contact, text, time_label, own_text, own_recent = \
+                                (None, None, "", "", [])
+                        else:
+                            contact, text, time_label, own_text, own_recent = \
+                                self.xtc.get_latest_message(root)
                     else:
                         contact, text, time_label, own_text, own_recent = (None, None, "", "", [])
                         if state == self.xtc.STATE_LOGIN:
@@ -578,7 +611,9 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
                 # 注意：聊天窗口模式下 get_latest_message 的 contact 本来就是 None，
                 # 所以这里**不能**用 `contact is not None` 当条件 —— 那样补发永远不会跑
                 # （用户报的"漏掉的消息再也补不上"就是这么来的）。
-                if state == self.xtc.STATE_CHAT:
+                # 停在"不是目标联系人"的聊天里时也不能跑补发：补发会按当前聊天窗口
+                # 读气泡，等于把别人的消息当孩子的消息补出去（B3）。
+                if state == self.xtc.STATE_CHAT and not self._poll_chat_wrong:
                     try:
                         self._forward_backlog(root, contact or "")
                     except Exception as e:  # noqa: BLE001
@@ -595,7 +630,11 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
                 # 连续无法读取任何东西（且不在聊天页/被弹窗挡住）-> 自愈
                 if not text and not own_recent:
                     self._poll_fail_streak += 1
-                    if self._poll_fail_streak in (6, 20) or self._poll_fail_streak % 60 == 0:
+                    # 停在别人聊天里时由上方的 B3 守卫负责导航回目标聊天；
+                    # 这里不再叠加一次"界面自愈"导航（两边同时点会互相打断）。
+                    if (not self._poll_chat_wrong
+                            and (self._poll_fail_streak in (6, 20)
+                                 or self._poll_fail_streak % 60 == 0)):
                         with self._op_lock:
                             state = self.xtc.recover(
                                 (self.cfg.get("target") or {}).get("xtc_contact", ""))
