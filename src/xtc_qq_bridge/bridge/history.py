@@ -36,8 +36,11 @@ class HistoryMixin:
         self._job_queue.put(("history_media", str(code or "").strip(), request_id or ""))
         return "queued"
 
-    def _do_history_media_job(self, code: str, request_id: str = "") -> None:
-        """工作线程内：查出历史图片并回发 QQ / 写回小天才聊天。"""
+    def _do_history_media_job(self, code: str, request_id: str = "") -> bool:
+        """工作线程内：查出历史图片并回发 QQ / 写回小天才聊天。
+
+        返回"结果回写是否成功"：失败时命令任务不能记 done，要留给下一轮重试（A6）。
+        """
         reply = ""
         entry = None
         data = b""
@@ -54,8 +57,7 @@ class HistoryMixin:
                          if entry is None else "图片文件已不在本地（可能已被清理）"))
             reply = f"查看图片失败：{why}"
             self._log("info", f"[查看图片] 未命中: code={code!r} {why}")
-            self._reply_history_media_result(reply, request_id)
-            return
+            return self._reply_history_media_result(reply, request_id)
         # 复原当时的抬头信息（时间 / 昵称 / 类型），这样 QQ 里看起来和当初那条一致
         try:
             dt = datetime.fromtimestamp(float(entry.get("t") or 0))
@@ -74,7 +76,7 @@ class HistoryMixin:
         else:
             reply = f"查看图片失败：发送到 QQ 未成功（检查插件/NapCat 是否在线） #{code}"
             self._log("error", f"[查看图片] 发送失败: {caption}")
-        self._reply_history_media_result(reply, request_id)
+        return self._reply_history_media_result(reply, request_id)
 
     def _resend_history_media(self, data: bytes, caption: str, kind: str) -> bool:
         """把历史图片发到配置的 QQ 目标（任一目标成功即算成功）。"""
@@ -110,25 +112,28 @@ class HistoryMixin:
                 self._log("warning", f"[查看图片] {target_type}:{target_id} 异常: {e}")
         return any_ok
 
-    def _reply_history_media_result(self, reply: str, request_id: str) -> None:
-        """把"查看图片"的结果回给用户。
+    def _reply_history_media_result(self, reply: str, request_id: str) -> bool:
+        """把"查看图片"的结果回给用户；返回"回写是否成功"。
 
         * 有 request_id（QQ 侧 `/小天才 查看图片`）-> 走插件回传，在原会话引用+@ 回复；
         * 没有 request_id（**小天才聊天里**输入的命令）-> 写回小天才聊天。
           成功也要回一句确认：图是发到 QQ 的，手表这边不给回执的话，
           用户在小天才里输入命令后会觉得"什么都没发生"。
+        以前这里忽略 `_reply_into_xtc` 的返回值，于是回写失败也被当成"已执行"记成 done，
+        命令永久丢失；现在如实返回，调用方据此决定是否重试（A6）。
         """
         if not reply:
-            return
+            return True
         if request_id:
             try:
                 ok = self.forwarder.reply_result(request_id, reply)
                 if not ok:
                     self._log("error", f"[查看图片回传] 失败: {reply[:80]}")
+                return bool(ok)
             except Exception as e:  # noqa: BLE001
                 self._log("warning", f"[查看图片回传] 异常: {e}")
-            return
-        self._reply_into_xtc(reply)
+                return False
+        return bool(self._reply_into_xtc(reply))
 
     def _match_source(self, entries: list[dict], source: str) -> list[dict]:
         """按来源过滤：支持「手表」「QQ私聊 <号>」「QQ群 <群号>」或裸的号
@@ -154,8 +159,12 @@ class HistoryMixin:
         return [e for e in entries if want in (e.get("source") or "")]
 
     def _do_history_job(self, count: int, request_id: str, into_chat: bool,
-                        source: str = "") -> None:
-        """工作线程内：读本地消息库 -> 格式化回传（不滚动界面，不依赖聊天页状态）。"""
+                        source: str = "") -> bool:
+        """工作线程内：读本地消息库 -> 格式化回传（不滚动界面，不依赖聊天页状态）。
+
+        返回"回传是否成功"：写回小天才聊天时就是 `_reply_into_xtc` 的结果。
+        命令任务据此决定是否记 done（失败要重试，A6）；QQ 侧动作的返回值可以忽略。
+        """
         entries = self.msgs.recent(1000)          # 先取全部，再做来源过滤
         if source:
             entries = self._match_source(entries, source)
@@ -174,16 +183,19 @@ class HistoryMixin:
         self._log("info", f"[历史消息] 来源={source or '全部'} {len(entries)} 条，回传方式: "
                           f"{'写入小天才聊天' if into_chat else 'QQ'}")
         if into_chat:
-            self._reply_into_xtc(reply)
-        elif request_id:
+            return bool(self._reply_into_xtc(reply))
+        if request_id:
             try:
                 ok = self.forwarder.reply_result(request_id, reply)
                 self._log("info" if ok else "error",
                           f"[历史消息回传] {reply[:120]}...（{'成功' if ok else '失败'}）")
+                return bool(ok)
             except Exception as e:  # noqa: BLE001
                 self._log("warning", f"历史消息回传异常: {e}")
+                return False
         else:
             self._notify("小天才历史消息：\n" + reply)
+            return True
 
     def _format_history_text(self, entries: list[dict], count: int,
                              max_chars: int = 3800) -> str:

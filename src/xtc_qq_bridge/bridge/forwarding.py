@@ -111,6 +111,89 @@ class ForwardingMixin:
         while len(self._fwd_clock) > 200:      # 只留最近若干条，避免无限增长
             self._fwd_clock.pop(next(iter(self._fwd_clock)), None)
 
+    # ------------------------------------------------------------ 媒体身份（哈希 / 截图指纹）
+    @staticmethod
+    def _media_fingerprint(data) -> str:
+        """媒体字节的短指纹（16 位 sha1）；算不出来返回空串（当作"没有指纹"）。"""
+        if not data:
+            return ""
+        try:
+            return hashlib.sha1(data).hexdigest()[:16]
+        except Exception:  # noqa: BLE001 指纹算不出来宁可多发一次，也不要漏发
+            return ""
+
+    def _media_identity_seen(self, contact, text: str, mhash: str) -> bool:
+        """同一张图片/表情是否已经处理过（历史库 / **正在异步转发**的短期去重表）。
+
+        为什么两处都要查：入队时 `_queue_forward` 打的是 `label or media_hash` 这个点；
+        无时间标签的媒体 label 为空，打的就是 media_hash 点，而轮询路径的**首次**判重只看
+        label，查不到。异步转发还没跑完时 history 里也还没写上哈希键 —— 于是同一张图
+        会被下一轮再入队一次（d2e4d48 引入的回归）。这里统一成"内容哈希身份"判重入口，
+        实时、补发、等待重试三条路径共用，保证正在转发中的同一张图不会被再次入队。
+        """
+        if not mhash:
+            return False
+        if self.history.seen("xtc", contact or "", text, mhash):
+            return True
+        return bool(self.dedup.seen(("xtc", contact or "", text, mhash)))
+
+    def _screenshot_guard_ttl(self) -> float:
+        """以截图发过的指纹有效期（秒）。
+
+        截图 -> 原图 的切换发生在"原图刚落盘"的几秒~几分钟内；窗口取得比短期去重表
+        （120 秒）长一些，覆盖原图落盘慢的情况。取 `forward.content_dedup_secs`，
+        但不低于 60 秒：即使把内容护栏配置成 0（关闭），这条防重复保护仍然生效。
+        """
+        return max(60.0, float(self._forward_content_guard or 0.0))
+
+    def _remember_screenshot_forward(self, contact, text: str,
+                                     sticker: dict | None) -> None:
+        """记下"这条消息是以**气泡截图**发出去的"（用截图内容当这条消息的视觉指纹）。
+
+        为什么需要：照片先按气泡截图发出（原图还没落盘），几秒后原图落盘，下一轮读到
+        同一气泡时取到的是**另一份字节**，内容哈希从 A 变成 B —— 历史/判重都对不上，
+        同一张照片于是再发一次（A4）。截图与气泡一一对应（同一气泡每次截图几乎逐字节
+        相同），所以这里存**截图指纹**：后续拿到原图时先比指纹，同一个气泡就不再发。
+        只存 sha1、不存图片本体，内存可控；按 TTL + 容量修剪，长期运行不会无限增长。
+        """
+        data = (sticker or {}).get("data")
+        if (sticker or {}).get("source") != "screenshot":
+            return
+        fp = self._media_fingerprint(data)
+        if not fp:
+            return
+        key = (contact or "", text or "", fp)
+        now = time.monotonic()
+        self._screenshot_fwd[key] = now
+        ttl = self._screenshot_guard_ttl()
+        for k, ts in list(self._screenshot_fwd.items()):
+            if now - ts > ttl:
+                self._screenshot_fwd.pop(k, None)
+        while len(self._screenshot_fwd) > 50:      # 只留最近的若干条
+            self._screenshot_fwd.pop(next(iter(self._screenshot_fwd)), None)
+
+    def _screenshot_already_sent(self, contact, text: str,
+                                 sticker: dict | None) -> bool:
+        """这条消息是不是**已经按气泡截图发过**（现在拿到的是同一气泡的原图）。
+
+        判据：本轮为找原图而抠下的那张气泡截图（`sticker["ref"]`，见 `_capture_media_now`）
+        的指纹，与"已按截图发出"的记录一致。不同照片的内容不同、指纹必然不同 ——
+        不会把真正另一张照片误判成重复；两张**内容完全相同**的照片本来就是同一条内容，
+        按历史哈希挡住（与既有行为一致）。
+        """
+        ref = (sticker or {}).get("ref")
+        fp = self._media_fingerprint(ref)
+        if not fp:
+            return False
+        key = (contact or "", text or "", fp)
+        ts = self._screenshot_fwd.get(key)
+        if ts is None:
+            return False
+        if time.monotonic() - ts > self._screenshot_guard_ttl():
+            self._screenshot_fwd.pop(key, None)
+            return False
+        return True
+
     def _stale_limit(self) -> float:
         """当前允许补发的最大年龄（秒）：0 = 不限。
 
@@ -353,6 +436,10 @@ class ForwardingMixin:
           * 失败的目标进补投计划：只补它们，退避 + 有上限，不再"每 5 秒一轮"。
         """
         disp = display_label or label
+        # 以气泡截图发出的消息立刻打指纹（幂等：`_queue_forward` 入队时已打过一次）。
+        # 这里兜住**同步转发**的调用方（如 `--catchup` 把 `_queue_forward` 换成同步版），
+        # 保证"先截图、后原图"在任何入口都只会发一次（A4）。
+        self._remember_screenshot_forward(contact, text, sticker)
         if self._forward_suppressed(contact, text, label):
             self._log("debug", f"[转发] 这条正在补投或刚转发过，跳过: {text[:24]!r}")
             return
@@ -591,6 +678,10 @@ class ForwardingMixin:
                     self._log("info", f"[图片] 取自图片缓存原图：{got.get('kind', '?')} "
                                       f"{len(got['data'])} 字节（{got.get('w')}x{got.get('h')}）")
                     got["label"] = "图片"
+                    # 带上**本轮气泡截图**的字节：同一气泡的截图指纹不变，
+                    # 用来认出"这张原图就是刚才按截图发过的那条消息"（A4）。
+                    if ref:
+                        got["ref"] = ref
                     return got
             if not item:
                 self._log("info", f"[图片] 界面上未找到这条图片消息的气泡（{text!r}），按文字转发")
@@ -621,6 +712,9 @@ class ForwardingMixin:
                 tag = f"，与界面比对 {score:.2f}" if isinstance(score, (int, float)) else ""
                 self._log("info", f"[表情包] 取自{where}：{got.get('kind', '?')} {anim} "
                                   f"{len(got['data'])} 字节（{got.get('w')}x{got.get('h')}）{tag}")
+                # 同上：带上本轮气泡截图，供"先截图、后原图"的同一条消息识别（A4）
+                if ref:
+                    got["ref"] = ref
                 return got
         if ref:
             self._log("info", f"[表情包] 没有可信原图（{name!r}），发界面气泡截图 "

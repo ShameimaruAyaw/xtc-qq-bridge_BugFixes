@@ -107,9 +107,16 @@ class MediaMixin:
             # 就退化成 ("xtc", 联系人, "图片", "")——之后**所有**无标签照片都会被判成
             # "已处理过"而静默丢弃（用户看到的就是"第二张照片再也没转发过来"）。
             mhash = self._media_hash(sticker)
-            if mhash and self.history.seen("xtc", contact or "", text, mhash):
+            # 与实时/补发路径同一套判重：内容哈希既查历史，也查"正在转发"的短期去重表；
+            # 另外还要看这条消息是不是**已经按气泡截图发过**（同一气泡后来才有原图，A4）。
+            if mhash and self._media_identity_seen(contact, text, mhash):
                 self._log("info", f"[媒体] 这张图片/表情之前已转发过（内容相同），不再重复: "
                                   f"{text[:24]!r}")
+                continue
+            if mhash and self._screenshot_already_sent(contact, text, sticker):
+                self._log("info", f"[媒体] 这条图片/表情已经按气泡截图发过，原图不再重复: "
+                                  f"{text[:24]!r}")
+                self.history.mark("xtc", contact or "", text, mhash)
                 continue
             # 无时间标签时用内容哈希当身份，与实时路径、补发路径保持同一套规则
             ident = label or (mhash or "")

@@ -15,14 +15,21 @@ def _allow_values(value, field: str, warn) -> set[str]:
         插件侧表现为"桥接未连接"；
       * 带引号的字符串 `allow_from: "10001"` -> 被当成可迭代对象逐个字符拆成
         {'1','0'}，配置里的号码被静默拒绝。
-    归一规则：str 视为**单个值**（不拆字符）；list/tuple 逐项转 str；
-    其它类型（int/dict/...）忽略并告警，让用户知道要加引号或写成列表。
+    归一规则：str 视为**单个值**（不拆字符）；int/float 视为单个号码
+    （YAML 里 `allow_from: 10001` 不带引号就是数字，这是最常见的正确写法）；
+    list/tuple 逐项转 str；其它类型（bool/dict/...）忽略并告警。
+
+    命名以单下划线开头是历史原因；**命令侧 `_qq_scope` 也 import 它** ——
+    两条链路必须用同一份归一语义，否则 `/小天才 提醒` 按字符拆群号永远匹配不上。
     """
     if value is None:
         return set()
     if isinstance(value, str):
         v = value.strip()
         return {v} if v else set()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        # bool 是 int 的子类，必须显式排除（`allow_from: true` 是配置错误，不是号码 True）
+        return {str(value)}
     if isinstance(value, (list, tuple)):
         return {str(x).strip() for x in value
                 if x is not None and str(x).strip()}
