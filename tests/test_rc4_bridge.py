@@ -137,6 +137,16 @@ class FakeXtc:
         self.kind = kind
         self.adb = FakeAdb()
         self.package = "com.xtc.watch"
+        self.open_chat_calls: list[str] = []
+        self.last_open_reason = ""
+
+    def _chat_matches_contact(self, contact: str, root=None) -> bool:
+        return self.contact == contact
+
+    def open_chat(self, contact: str) -> bool:
+        self.open_chat_calls.append(contact)
+        self.last_open_reason = "测试桩：本轮不真正导航"
+        return False
 
     def app_state_with_root(self, attempts: int = 2):
         return self.STATE_CHAT, ET.fromstring("<hierarchy/>")
@@ -622,6 +632,41 @@ def test_a6_history_commands_report_writeback_failure() -> None:
         cleanup(root)
 
 
+# ------------------------------------------------------------------ B3 轮询侧守卫
+def test_b3_poll_skips_wrong_chat() -> None:
+    """B3：轮询停在"不是目标联系人"的聊天里时，不读消息、不跑补发，并尝试导航。
+
+    B3 主修复在 `open_chat`（AGENT rc4/adb 提交），但它只在被调用时生效；轮询在
+    "已经在聊天页"时不会再调它。这里覆盖轮询侧守卫：标题读得到且与目标不符
+    （用户手动切到别人的聊天）时不能把别人的消息当孩子的消息转发。
+    """
+    root = tmp_root()
+    try:
+        br, fwd, xtc = make_backlog_bridge(root, [_photo_bubble()])
+        br._poll_interval = 0.05
+        xtc.text, xtc.kind, xtc.time_label = "图片", "image", ""
+        br._capture_sticker = lambda *a, **k: {"data": PHOTO_A, "kind": "png",
+                                              "source": "cache"}
+        xtc.contact = "奶奶"                 # App 停在别人的聊天里
+        calls = install_forward_spy(br)
+        run_poll(br, 0.4)
+        check("停在别人聊天里时不入队任何消息", len(calls) == 0,
+              f"入队 {len(calls)} 次: {[c['text'] for c in calls]}")
+        check("检测到不是目标联系人并尝试导航回目标聊天",
+              xtc.open_chat_calls == ["小宝"], f"open_chat 调用 {xtc.open_chat_calls}")
+
+        # 导航回目标聊天后恢复读取与转发
+        xtc.contact = "小宝"
+        xtc.open_chat_calls = []
+        run_poll(br, 0.3)
+        check("回到目标聊天后恢复读取与转发", len(calls) >= 1,
+              f"入队 {len(calls)} 次")
+        check("目标聊天下不触发导航", xtc.open_chat_calls == [],
+              f"open_chat 调用 {xtc.open_chat_calls}")
+    finally:
+        cleanup(root)
+
+
 # ------------------------------------------------------------------ main
 def main() -> int:
     tests = [
@@ -633,6 +678,7 @@ def main() -> int:
         test_a4_screenshot_then_original_sent_once,
         test_a5_webhook_allow_scope_semantics,
         test_a6_history_commands_report_writeback_failure,
+        test_b3_poll_skips_wrong_chat,
     ]
     for fn in tests:
         print(f"--- {fn.__name__} ---")
