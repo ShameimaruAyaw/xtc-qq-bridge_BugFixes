@@ -316,23 +316,65 @@ class PopupMixin:
                 return nd
         return None
 
+    def _chat_content_nodes(self, root: ET.Element) -> set:
+        """聊天/消息列表内容子树里的节点（消息列表容器 / 气泡 / 输入框 / 会话行文字）。
+
+        `_looks_like_dialog` 的"多个按钮文案"启发式必须排除这些节点：聊天页里
+        孩子连发"好的""知道了"两条消息时，它们只是**气泡正文**；旧实现把这两条
+        文案当成两个对话框按钮，于是正常聊天页被判成弹窗（缺陷 B2），桥接整轮
+        不读消息，`settle()` 还会去点气泡。消息列表的会话预览（"好的""知道了"）
+        同理不能当按钮文案。弹窗自己的按钮在聊天容器之外，排除后照旧能认出来
+        （真 Dialog 另有 parentPanel/button1 这类强证据）。
+        """
+        list_text_tails = set(_CONTACT_NAME_IDS) | set(_CONTACT_PREVIEW_IDS)
+        excluded = set()
+        for n in root.iter("node"):
+            tail = self._id_tail(n).lower()
+            cls = n.get("class", "") or ""
+            if (tail in ("rv_chat_msg_chat", "rv_chat_msg", "lv_chat_msg")
+                    or cls.endswith("RecyclerView") or "chat_msg_item" in tail
+                    or tail == "et_chat_text_content" or tail in list_text_tails):
+                excluded.add(n)
+                excluded.update(n.iter("node"))
+        return excluded
+
     def _looks_like_dialog(self, root: ET.Element, focus: str = "") -> bool:
-        """是否像"弹窗/对话框"场景：独立弹窗窗口、对话框标题控件、
+        """是否像"弹窗/对话框"场景：独立弹窗窗口、对话框结构/标题控件、
         或界面上同时出现多个对话框按钮文本。用于给"点关闭/跳过"类动作兜底证据，
-        避免在正常聊天/列表页误点。"""
+        避免在正常聊天/列表页误点。
+
+        证据分两层：
+        * **强证据**（任一成立）：`_looks_like_popup` 的结构、PopupWindow/Dialog
+          的 focus/Activity、系统对话框容器（android:id/parentPanel）、系统按钮
+          （android:id/button1/button2）、应用对话框的标题/操作按钮 id；
+        * **弱启发式**：界面上至少两个"按钮文案"。这一条**只在非聊天内容节点上计票**
+          （见 `_chat_content_nodes`），否则聊天页的气泡正文就会被当成按钮（缺陷 B2）。
+          弹窗盖在聊天页上时，它的按钮不在聊天容器里，仍能正常计票。
+        """
         if self._looks_like_popup(root, focus):
             return True
         low = (focus or "").lower()
         if "popupwindow" in low or "dialog" in low:
             return True
+        # 强结构证据：系统对话框容器/标准按钮 + 应用对话框的标题与操作按钮 id。
+        # 聊天页标题栏是 tv_titleBar_title，不会命中 tv_title。
         for n in root.iter("node"):
-            if self._id_tail(n).lower() in ("tv_title", "dialog_title", "btn_sure",
-                                            "btn_cancel", "tv_cancel", "alert_title"):
+            rid = (n.get("resource-id", "") or "").lower()
+            tail = self._id_tail(n).lower()
+            if rid == "android:id/parentpanel" or tail == "parentpanel":
+                return True
+            if rid.startswith("android:id/") and tail in ("button1", "button2"):
+                return True
+            if tail in ("tv_title", "dialog_title", "btn_sure",
+                        "btn_cancel", "tv_cancel", "alert_title"):
                 return True
         keys = ("同意", "确定", "知道了", "好的", "确认", "允许", "取消", "关闭", "不同意",
                 "以后再说", "稍后再说", "重试")
+        excluded = self._chat_content_nodes(root)
         hit = 0
         for n in root.iter("node"):
+            if n in excluded:
+                continue
             t = (n.get("text") or "").strip()
             if t in keys:
                 hit += 1
@@ -342,20 +384,34 @@ class PopupMixin:
 
     def _tap_any_dialog_button(self, root: ET.Element, focus: str = "") -> bool:
         """点通用对话框按钮。优先"跳过/取消"类（避免误触下载、更新、支付），
-        其次确认类。仅当界面存在"对话框特征"时才动作，避免误点正常界面按钮。"""
+        其次确认类。仅当界面存在"对话框特征"时才动作，避免误点正常界面按钮。
+
+        查找按钮时同样排除聊天内容节点：即使界面上另有对话框特征，也**绝不能**
+        把聊天气泡里的"好的/知道了"当成对话框按钮点下去（缺陷 B2）。
+        """
         if not self._looks_like_dialog(root, focus):
             return False
+        excluded = self._chat_content_nodes(root)
+
+        def _find_button(key: str):
+            for n in root.iter("node"):
+                if n in excluded:
+                    continue
+                if (n.get("text") or "").strip() == key:
+                    return n
+            return None
+
         skip_keys = ("以后再说", "稍后再说", "暂不更新", "稍后更新", "下次再说", "暂不升级",
                      "取消", "关闭", "不同意", "暂不", "忽略")
         confirm_keys = ("同意", "确定", "知道了", "好的", "确认", "允许")
         for key in skip_keys:
-            n = self.adb.find_element(root, text=key)
+            n = _find_button(key)
             if n is not None and not self._popup_blocked(n):
                 self.adb.tap_element(n)
                 self.log("info", f"已点击对话框按钮: {key}")
                 return True
         for key in confirm_keys:
-            n = self.adb.find_element(root, text=key)
+            n = _find_button(key)
             if n is not None and not self._popup_blocked(n):
                 self.adb.tap_element(n)
                 self.log("info", f"已点击对话框按钮: {key}")

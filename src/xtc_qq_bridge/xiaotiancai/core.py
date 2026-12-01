@@ -45,7 +45,11 @@ class Xiaotiancai(StateMixin, LoginMixin, PopupMixin, ChatMixin, SendMixin):
         # 完整配置与各子段：弹窗/登录这些行为也要能调（此前只有 ui 段可配）
         self.cfg = cfg
         self.popup = cfg.get("popup", {}) or {}
-        self.login = cfg.get("login", {}) or {}
+        # 注意：这里**不能**叫 self.login —— 实例属性会遮蔽 LoginMixin.login() 方法，
+        # 于是 self.xtc.login(phone, password) 变成"调用一个 dict"，抛
+        # TypeError: 'dict' object is not callable，自动账密登录 100% 失效
+        # （且被桥接的宽泛 except 吞掉后表现为无限重试，很难看出原因）。
+        self.login_cfg = cfg.get("login", {}) or {}
         self.logger = logger
         self._cache_path = cache_path or ""
         self._warned_not_login = False

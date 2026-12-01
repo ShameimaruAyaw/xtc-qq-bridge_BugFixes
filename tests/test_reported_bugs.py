@@ -2536,7 +2536,7 @@ def test_sticker_forward_one_way() -> None:
 
         # ⑤ 单向：QQ -> 小天才 的发送路径里没有任何图片逻辑
         fwd4 = _Fwd()
-        xtc4 = Xiaotiancai(FakeAdb(chat_page_xml(), "com.xtc.watch/.ChatActivity"),
+        xtc4 = Xiaotiancai(FakeAdb(chat_page_xml(title="小宝"), "com.xtc.watch/.ChatActivity"),
                            {"ui": {}}, logger=None)
         sent = {"n": 0}
 
@@ -2716,7 +2716,7 @@ def test_wake_before_relaunch() -> None:
     adb.screen_on = lambda: not adb.asleep
 
     def dump_ui(retries=3, delay=2.0):
-        return ET.fromstring(node_xml("") if adb.asleep else chat_page_xml())
+        return ET.fromstring(node_xml("") if adb.asleep else chat_page_xml(title="小宝"))
 
     adb.dump_ui = dump_ui
 
@@ -4478,9 +4478,18 @@ class Recorder:
         self._add("debug", m)
 
 
-def chat_page_xml(bubble: str = "晚上回家吃饭") -> str:
-    """聊天页：有消息气泡 + 输入栏。"""
+def chat_page_xml(bubble: str = "晚上回家吃饭", title: str | None = None) -> str:
+    """聊天页：有消息气泡 + 输入栏。
+
+    title 传联系人名时加上聊天标题栏节点：open_chat 现在必须用它确认
+    "当前聊天就是目标联系人"（缺陷 B3），没有标题会被当成"不是目标"。
+    """
+    head = ""
+    if title:
+        head = n(cls="android.widget.TextView", text=title, desc=f"和{title}的聊天",
+                 rid="com.xtc.watch:id/tv_titleBar_title", bounds="[380,40][700,90]")
     return node_xml(
+        head +
         n(cls="android.widget.TextView", text=bubble, bounds="[60,1200][600,1280]",
           rid="com.xtc.watch:id/chat_msg_item_content", desc=f"王五发的消息,{bubble}") +
         n(cls="android.widget.EditText", text="", bounds="[40,1700][900,1800]",
@@ -4541,9 +4550,13 @@ def test_chat_page_detection() -> None:
 
 
 def test_open_chat_when_already_in_chat() -> None:
-    """已经在聊天页时，open_chat 必须直接成功，绝不能去列表里找联系人。"""
+    """已经在**目标联系人**的聊天页时，open_chat 必须直接成功，绝不能去列表找联系人。
+
+    注意：open_chat 现在会核对聊天标题（缺陷 B3），所以这里必须给出与
+    target.xtc_contact 一致（张三）的标题；标题为空/不符时按"不是目标"导航。
+    """
     for focus in ("com.xtc.watch/.ChatActivity", "com.xtc.watch/.WhateverActivity"):
-        adb = FakeAdb(chat_page_xml(), focus=focus)
+        adb = FakeAdb(chat_page_xml(title="张三"), focus=focus)
         rec = Recorder()
         xtc = Xiaotiancai(adb, {"ui": {"interaction_delay": 0.1}}, logger=rec)
         ok = xtc.open_chat("张三")
