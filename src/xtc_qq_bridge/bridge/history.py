@@ -6,6 +6,11 @@ from .shared import *  # noqa: F401,F403
 from ..utils import timelabel
 
 
+# 帮助列表里的 AI 对话说明。为什么加在这里而不是 core 的 _XTC_USAGE：
+# core 只保留生命周期挂钩，帮助文本仍由 `_xtc_usage` 统一返回。
+_AI_CHAT_USAGE_LINE = "/小天才 对话 <内容>          与 AstrBot AI 对话（对话 清空 清空上下文）"
+
+
 class HistoryMixin:
     """历史消息与 xtc 侧命令"""
 
@@ -389,5 +394,5 @@ class HistoryMixin:
         return timelabel.label_epoch(time_label, now)
 
     def _xtc_usage(self) -> str:
-        return self._XTC_USAGE
+        return self._XTC_USAGE + "\n" + _AI_CHAT_USAGE_LINE
 

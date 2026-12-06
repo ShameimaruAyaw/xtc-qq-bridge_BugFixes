@@ -9,6 +9,12 @@ from .reverse import _allow_values
 from ..version import about_text
 
 
+# `/小天才 对话` 的子命令用法（无参数时返回；与帮助列表里的一行互相补充）。
+_AI_CHAT_CMD_USAGE = ("用法：/小天才 对话 <内容>\n"
+                      "      /小天才 对话 清空    清空 AI 对话上下文\n"
+                      "别名：ai / AI；清空也可写 清除 / clear / 重置")
+
+
 class CommandMixin:
     """命令去重与 xtc 命令辅助"""
 
@@ -164,6 +170,10 @@ class CommandMixin:
                 return self._settle_cmd_reply(self._cmd_history(args))
             elif sub in ("查看图片", "看图", "image"):
                 return self._settle_cmd_reply(self._cmd_view_image(args))
+            elif sub.lower() in ("对话", "聊天", "ai"):
+                # 入队即算成功（A6）：AI 回复稍后由独立线程异步写回，
+                # 不能让命令工作线程在这里等几十秒。
+                return self._settle_cmd_reply(self._cmd_ai_chat(args))
             elif sub in ("搜索", "search"):
                 reply = self._cmd_search(args)
             elif sub in ("在线人数", "online"):
@@ -233,6 +243,23 @@ class CommandMixin:
         # 已处于工作线程：直接同步执行（图通过转发器发回 QQ）；
         # 结果回写是否成功如实上报，失败才能重试（A6）。
         return self._do_history_media_job(code, "")
+
+    def _cmd_ai_chat(self, args: str) -> bool | str:
+        """参数：<内容> 或 清空。
+
+        返回 True = 已入队（稍后异步回复）；str = 用法/立即错误（由外层写回聊天）。
+        """
+        text = (args or "").strip()
+        if not text:
+            return _AI_CHAT_CMD_USAGE
+        if text.lower() in ("清空", "清除", "clear", "重置"):
+            if self.clear_ai_chat_history():
+                return "已清空 AI 对话上下文"
+            return "未开启上下文记录"
+        out = self.fetch_ai_chat(text)
+        if out is None:
+            return True          # 已入队：不触发命令重试
+        return out
 
     def _cmd_search(self, args: str) -> str:
         if not args:

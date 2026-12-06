@@ -12,9 +12,11 @@ from .reverse import ReverseMixin
 from .login import LoginMixin
 from .history import HistoryMixin
 from .commands import CommandMixin
+from .ai_chat import AIChatMixin
 
 
-class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, HistoryMixin, CommandMixin):
+class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin,
+                    HistoryMixin, CommandMixin, AIChatMixin):
     _XTC_USAGE = ("用法（在小天才聊天里直接输入）：\n"
                   "/小天才 搜索 <昵称>          白名单QQ私聊/群聊中找人（附最后消息时间）\n"
                   "/小天才 在线人数 <分钟>      最近N分钟白名单QQ会话发言人数（1-60）\n"
@@ -304,6 +306,8 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
         self._cmd_done_file = str(runtime_paths.data_path("xtc_cmd_done.json"))
         self._cmd_lock = threading.Lock()
         self._load_cmd_done()
+        # AI 对话（小天才 <-> AstrBot）：只读配置、建队列/历史对象，不启动线程。
+        self._init_ai_chat()
 
     def catchup_now(self, screens: int = 0) -> int:
         """命令行一次性补发：确保在小天才聊天页，然后走与轮询相同的补发逻辑。
@@ -388,6 +392,8 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
         self._fwd_retry_thread = threading.Thread(target=self._forward_retry_loop,
                                                   name="xtc-fwd-retry", daemon=True)
         self._fwd_retry_thread.start()
+        # AI 请求可能耗时几十秒，必须独立于发送/命令工作线程。
+        self._start_ai_chat()
         self._log("info", f"小天才消息轮询已启动（间隔 {self._poll_interval}s）")
         # 启动即自动初始化（等价于 QQ 命令 /小天才 初始化，以前只有手动发命令才会做）：
         # ADB 模式：清弹窗 -> 确认前台 -> 按需登录 -> 进入聊天页 -> 清空输入框残留。
@@ -413,6 +419,8 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
             self._job_thread.join(timeout=5)
         if self._fwd_retry_thread:
             self._fwd_retry_thread.join(timeout=5)
+        # AI 对话线程独立于任务队列：先停线程并落盘上下文，再统一 flush 其它状态。
+        self._stop_ai_chat()
         # 显式落盘：去重表/回声表/消息库都改成了"脏标记 + 节流刷盘"，
         # 正常退出时靠 atexit 也能刷，但 SIGTERM/stop() 路径不保证 atexit 一定执行
         # （例如被 systemd 强制终止）。这里主动 flush，避免丢掉最后一秒的判定记录
