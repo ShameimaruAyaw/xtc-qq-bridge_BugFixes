@@ -18,14 +18,16 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import inspect
 import json
 import logging
+import math
 import threading
 import time
 import urllib.parse
 import urllib.request
 from collections import deque
-from concurrent.futures import Future
+from concurrent.futures import CancelledError as FutureCancelledError, Future
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -74,6 +76,16 @@ _USAGE = ("用法：\n"
 _NO_RESULT_TEXT = ("桥接未返回结果（可能超时或未确认送达），请检查桥接日志"
                    "（webhook 端口/token 是否与插件一致、QQ 目标是否配置正确）")
 
+# AI 对话端点（/api/ai_chat）的默认会话 ID、超时范围与等待余量。
+# 余量是给"协程刚算出结果、HTTP 线程还差一步取回"留的调度时间；没有它，
+# 模型在 timeout 边界返回时会被误判成超时。夹取范围是给模型调用兜底，
+# 防止桥接传 0/99999 把 HTTP 线程挂死或瞬间超时。
+_AI_DEFAULT_SESSION = "xtc-watch-ai"
+_AI_TIMEOUT_MIN = 5
+_AI_TIMEOUT_MAX = 120
+_AI_TIMEOUT_MARGIN = 5
+_AI_NOT_READY_ERROR = "插件尚未初始化或已停止"
+
 
 def _as_int(value, default: int) -> int:
     """把请求体里的值安全地转成 int。
@@ -94,6 +106,27 @@ def _as_int(value, default: int) -> int:
         return int(value)
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _clamp_ai_timeout(value) -> float:
+    """把 AI 对话的 timeout 夹取到 5..120 秒（缺省 60）。
+
+    与 `_as_int` 不同，这里必须接受小数：测试/调用方用 0.2 秒验证超时路径，
+    若先 `int()` 会把 0.2 抹成 0 再被下限抬到 5 秒，测试反而要等 5 秒。
+    JSON 里的 NaN/Infinity 会被 Python 解析成 nan/inf，也要回落缺省值，
+    否则 `min/max` 之后 `future.result(timeout=nan)` 会抛 ValueError。
+    """
+    try:
+        if value is None or value == "" or isinstance(value, bool):
+            seconds = 60.0
+        else:
+            seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        seconds = 60.0
+    if not math.isfinite(seconds):
+        seconds = 60.0
+    clamped = max(float(_AI_TIMEOUT_MIN), min(float(_AI_TIMEOUT_MAX), seconds))
+    return int(clamped) if clamped.is_integer() else clamped
 
 
 def _token_ok(got: str, expected: str) -> bool:
@@ -1072,6 +1105,139 @@ class Main(star.Star):
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": f"发送异常: {e}"}
 
+    # ------------------------------------------------------------------ AI 对话（/api/ai_chat）
+    def ai_chat_request(self, message: str, session_id: str = _AI_DEFAULT_SESSION,
+                        contexts: list | None = None, timeout=60) -> dict:
+        """HTTP 线程调用：用 AstrBot 当前对话模型生成回复，并同步等结果。
+
+        为什么不在 HTTP 线程里直接跑：provider 是异步的且活在 AstrBot 主事件
+        循环里。这里复用 `_submit_http_task` 投递，插件 terminate() 才能把仍在
+        等待的对话 future 一并取消 —— 否则重载后会留下访问已关闭循环的野协程。
+        """
+        started = time.monotonic()
+        question = message if isinstance(message, str) else str(message)
+        session_id = str(session_id or _AI_DEFAULT_SESSION)
+        if not isinstance(contexts, list):
+            contexts = []
+        timeout = _clamp_ai_timeout(timeout)
+        self._lg().info(
+            "[xtc_qq_bridge] 收到 AI 对话请求（session=%s，问题：%s）",
+            session_id, question.strip()[:80])
+
+        future = self._submit_http_task(
+            self._do_ai_chat(question, session_id, contexts))
+        try:
+            # + 余量：给协程调度/取回结果留时间，避免卡在边界上的回复被判超时。
+            result = future.result(timeout=timeout + _AI_TIMEOUT_MARGIN)
+        except (TimeoutError, asyncio.TimeoutError):
+            # 取消底层协程：否则模型仍在生成，白占用主循环和 provider 并发额度。
+            future.cancel()
+            error = f"AI 回复超时（{timeout:g} 秒）"
+            self._lg().warning("[xtc_qq_bridge] AI 对话失败：%s", error)
+            return {"ok": False, "error": error}
+        except RuntimeError:
+            # _submit_http_task 用 RuntimeError 表达"插件未初始化/已停止"。
+            self._lg().warning("[xtc_qq_bridge] AI 对话失败：%s", _AI_NOT_READY_ERROR)
+            return {"ok": False, "error": _AI_NOT_READY_ERROR}
+        except FutureCancelledError:
+            # terminate() 取消 _http_futures 时，HTTP 线程看到的是 CancelledError；
+            # 对调用方而言和"未就绪"同类（插件重载后重试即可）。
+            self._lg().warning("[xtc_qq_bridge] AI 对话失败：%s", _AI_NOT_READY_ERROR)
+            return {"ok": False, "error": _AI_NOT_READY_ERROR}
+        except Exception as e:  # noqa: BLE001
+            error = f"AI 调用异常：{type(e).__name__}: {e}"[:300]
+            self._lg().warning("[xtc_qq_bridge] AI 对话失败：%s", error[:240])
+            return {"ok": False, "error": error}
+
+        if not isinstance(result, dict):
+            error = "AI 调用返回类型错误"
+            self._lg().warning("[xtc_qq_bridge] AI 对话失败：%s", error)
+            return {"ok": False, "error": error}
+        if not result.get("ok"):
+            reason = str(result.get("error") or "未知原因")
+            # _do_ai_chat 的兜底 except 已为异常记过 warning，这里不再重复刷屏。
+            if not reason.startswith("AI 调用异常："):
+                self._lg().warning("[xtc_qq_bridge] AI 对话失败：%s", reason[:240])
+        else:
+            self._lg().info(
+                "[xtc_qq_bridge] AI 对话成功（用时 %.2fs，回复 %d 字）",
+                time.monotonic() - started,
+                len(str(result.get("reply") or "")))
+        return result
+
+    async def _do_ai_chat(self, message: str, session_id: str = _AI_DEFAULT_SESSION,
+                          contexts: list | None = None) -> dict:
+        """在主事件循环里调 AstrBot 当前对话模型，返回契约结构。
+
+        兼容策略（4.27.4 为基线，同时向前兼容）：
+        1. 4.x 旧接口 `context.get_using_provider()` + `provider.text_chat(...)`；
+        2. provider 不接受 `system_prompt` 时（TypeError）去掉该参数重试一次；
+        3. provider 路径失败时退到 `context.llm_generate(...)`；不同版本对
+           `chat_provider_id` 的要求不同，先不带、TypeError 再补 None 试一次。
+        """
+        if not isinstance(contexts, list):
+            contexts = []
+        try:
+            provider = None
+            getter = getattr(self.context, "get_using_provider", None)
+            if callable(getter):
+                provider = getter()
+                # 4.x 是同步返回；若未来版本改成 async，这里也能正确等待。
+                if inspect.isawaitable(provider):
+                    provider = await provider
+            if provider is None:
+                return {"ok": False,
+                        "error": "AstrBot 未配置可用的对话模型，请先在 WebUI 配置 Provider"}
+            system_prompt = ""
+            try:
+                raw_prompt = self.config.get("ai_system_prompt", "") or ""
+            except AttributeError:  # 兼容非 dict 的自定义配置对象
+                raw_prompt = ""
+            if not isinstance(raw_prompt, str):
+                raw_prompt = str(raw_prompt)
+            system_prompt = raw_prompt.strip()
+            try:
+                kwargs = {"prompt": message, "session_id": session_id,
+                          "contexts": contexts}
+                chat = getattr(provider, "text_chat", None)
+                if not callable(chat):
+                    raise TypeError("provider 没有可调用的 text_chat")
+                if system_prompt:
+                    kwargs["system_prompt"] = system_prompt
+                try:
+                    resp = await chat(**kwargs)
+                except TypeError:
+                    # 不同版本签名差异：不接受 system_prompt 就去掉再试一次。
+                    kwargs.pop("system_prompt", None)
+                    resp = await chat(**kwargs)
+            except Exception as provider_exc:  # noqa: BLE001
+                generator = getattr(self.context, "llm_generate", None)
+                if not callable(generator):
+                    raise provider_exc
+                try:
+                    resp = await generator(prompt=message, contexts=contexts)
+                except TypeError:
+                    resp = await generator(
+                        prompt=message, contexts=contexts, chat_provider_id=None)
+            text = getattr(resp, "completion_text", "")
+            if text is None:
+                text = ""
+            text = str(text).strip()
+            if not text:
+                # 部分版本返回纯字符串/自定义对象：str(resp) 有内容也算回复。
+                text = "" if resp is None else str(resp).strip()
+            if not text:
+                return {"ok": False, "error": "模型没有返回内容"}
+            return {"ok": True, "reply": text}
+        except asyncio.CancelledError:
+            # 插件停止/HTTP 超时会取消本协程：必须原样抛出，不能转成业务错误，
+            # 否则 terminate() 的 gather 等不到真正的取消，超时语义也会被吞掉。
+            raise
+        except Exception as e:  # noqa: BLE001
+            detail = f"{type(e).__name__}: {e}"[:300]
+            self._lg().warning("[xtc_qq_bridge] AI 调用异常：%s", detail[:240])
+            return {"ok": False, "error": f"AI 调用异常：{detail}"}
+
 
 class _HttpHandler(BaseHTTPRequestHandler):
     """本地端点：
@@ -1082,6 +1248,8 @@ class _HttpHandler(BaseHTTPRequestHandler):
     POST /api/qq_search           -> xtc 侧「搜索」：白名单私聊/群聊按昵称搜人
     POST /api/qq_online           -> xtc 侧「在线人数」：最近N分钟白名单会话发言人数
     POST /api/qq_remind           -> xtc 侧「提醒」：在群内 @ 某 QQ 用户
+    POST /api/ai_chat             -> 用 AstrBot 当前对话模型生成回复
+                                     {message, session_id[, contexts], timeout}
     """
 
     plugin: Main | None = None
@@ -1167,7 +1335,8 @@ class _HttpHandler(BaseHTTPRequestHandler):
             self._json({"ok": True})
             return
         if path != "/api/forward" and path not in (
-                "/api/qq_search", "/api/qq_online", "/api/qq_remind"):
+                "/api/qq_search", "/api/qq_online", "/api/qq_remind",
+                "/api/ai_chat"):
             self._json({"ok": False, "error": "not found"}, 404)
             return
         if not self._auth():
@@ -1176,6 +1345,30 @@ class _HttpHandler(BaseHTTPRequestHandler):
         body = self._read_json()
         if body is None:
             self._json({"ok": False, "error": "bad json"}, 400)
+            return
+        if path == "/api/ai_chat":
+            if self.plugin is None:
+                self._json({"ok": False, "error": "plugin not ready"}, 503)
+                return
+            message = body.get("message", "")
+            if not isinstance(message, str) or not message.strip():
+                self._json({"ok": False, "error": "missing message"}, 400)
+                return
+            session_id = str(body.get("session_id") or _AI_DEFAULT_SESSION)
+            contexts = body.get("contexts")
+            if not isinstance(contexts, list):
+                contexts = []
+            try:
+                result = self.plugin.ai_chat_request(
+                    message, session_id, contexts, body.get("timeout", 60))
+            except Exception as e:  # noqa: BLE001 HTTP 线程抛错会变成连接重置
+                result = {"ok": False,
+                          "error": f"AI 调用异常：{type(e).__name__}: {e}"[:300]}
+            if not isinstance(result, dict):
+                result = {"ok": False, "error": "AI 调用返回类型错误"}
+            # 事件循环未就绪/插件正在停止：契约要求 503（区别于业务失败的 200）。
+            code = 503 if result.get("error") == _AI_NOT_READY_ERROR else 200
+            self._json(result, code)
             return
         if self.plugin is None:
             self._json({"ok": False, "error": "plugin not ready"}, 500)

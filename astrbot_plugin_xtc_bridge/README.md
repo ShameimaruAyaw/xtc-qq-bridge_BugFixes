@@ -41,6 +41,17 @@
 - 这些查询通过 aiocqhttp 适配器的 `bot.call_action(...)` 调 OneBot v11 API；
   需要 NapCat 在线且机器人至少收到过一条消息（用于学习平台 ID）。
 
+## AI 对话端点（xtc 侧 AI）
+
+- `POST /api/ai_chat`：用 AstrBot **当前配置的对话模型**生成回复（与 QQ 侧 AI 同一个 Provider）。
+  - 请求：`{"message": "用户问题", "session_id": "xtc-watch-ai", "contexts": [{"role": "user", "content": "..."}], "timeout": 60}`
+    （`contexts` 可省略或为空；`session_id` 默认 `xtc-watch-ai`；`timeout` 默认 60，夹取 5~120 秒）
+  - 成功：`{"ok": true, "reply": "AI 回复文本"}`
+  - 业务失败（未配置模型/调用异常/超时）：HTTP 200 `{"ok": false, "error": "简短原因"}`
+  - 鉴权失败 401；JSON 非法或缺少 `message` 400；插件未就绪或事件循环不可用 503。
+- 鉴权与其它端点一致：`X-Bridge-Token` 请求头优先，`access_token` 查询参数兜底；未配置 `token` 时不校验。
+- 配置项 `ai_system_prompt`（默认空）：非空时作为 `system_prompt` 传给对话模型，留空则不传。
+
 ## 工作原理
 
 ```
