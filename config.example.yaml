@@ -102,7 +102,7 @@ forward:
 # ---------------------------------------------------------------------
 ai_chat:
   enabled: true                  # 是否启用（关闭后 对话 命令回复"未开启"）
-  history: true                  # 是否把对话上下文记录到 data/ai_chat_history.json（默认开启）
+  history: true                  # 记录对话上下文（默认开启；IM 模式按账号隔离 -> data/accounts/<账号>/ai_chat_history.json）
   history_max_messages: 20       # 每个会话最多保留多少条消息（user+assistant 各算一条）
   timeout: 60                    # 等待 AI 回复的超时（秒），夹取 5..120
   max_reply_chars: 900           # 写回手表前的截断长度（聊天输入框过长的既有上限是 900）

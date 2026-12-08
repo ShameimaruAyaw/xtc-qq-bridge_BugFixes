@@ -4,7 +4,9 @@
 为什么单独一个 mixin + 独立线程：
 * AI 请求可能要等几十秒（模型思考 + 插件转发），绝不能占用发送/命令工作线程，
   否则用户发到手表的消息会排在 AI 回复后面；
-* 上下文记录是可选的，关闭时连 `data/ai_chat_history.json` 都不应创建；
+* 上下文记录是可选的，关闭时连 `ai_chat_history.json` 都不应创建
+  （落盘位置由 `runtime_paths.data_path()` 决定，IM 模式下按账号隔离到
+  `data/accounts/<账号键>/`）；
 * 失败（插件未就绪、超时、回复为空）只回一句错误给手表，线程必须继续活下去。
 """
 from __future__ import annotations

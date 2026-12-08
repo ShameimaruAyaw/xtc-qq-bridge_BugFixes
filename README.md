@@ -679,7 +679,7 @@ logs/xtc-qq-bridge-20261018-194217.log
 - 需要 AstrBot + 插件运行（QQ 侧命令的搜索范围 = `webhook.allow_from` + `webhook.allow_groups`）。
 
 **AI 对话**：需要 `forward.mode: plugin`，桥接调用插件端点 `POST {base_url}/api/ai_chat`；
-上下文默认记录在 `data/ai_chat_history.json`（`ai_chat.history: false` 关闭，关闭后不创建该文件），
+上下文默认记录在数据目录的 `ai_chat_history.json`（IM 直连模式按账号隔离，实际路径为 `data/accounts/<账号键>/ai_chat_history.json`；`ai_chat.history: false` 关闭，关闭后不创建该文件），
 每会话最多保留 `ai_chat.history_max_messages` 条；超时、截断长度与会话标识见配置的 `ai_chat` 段。
 
 **注意**：每次收到这类命令，桥接控制台都会打印

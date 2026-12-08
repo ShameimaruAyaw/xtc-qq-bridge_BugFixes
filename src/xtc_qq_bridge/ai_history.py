@@ -4,7 +4,8 @@
 为什么单独一个模块：AI 对话上下文的生命周期与消息库/去重表不同——它只在
 `ai_chat.enabled` 且 `forward.mode=plugin` 时使用，容量很小，并且可以整体关闭。
 独立实现让 `ai_chat.history: false` 真正做到**不创建、不读取**
-`data/ai_chat_history.json`，而不是建好对象再绕过。
+`data/ai_chat_history.json`（IM 模式按账号隔离到 `data/accounts/<账号键>/`），
+而不是建好对象再绕过。
 
 存储格式（便于人工查看/迁移）：
 
