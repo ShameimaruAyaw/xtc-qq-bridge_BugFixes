@@ -139,10 +139,27 @@ class ImSession:
         # （systemd 日志里是 status=11/SEGV + core-dump），重启后整个桥接重来一遍。
         self._io_lock = threading.RLock()
         self._closed = False
+        # "连接已坏"：对端关闭、TLS 致命错误、心跳失败后置位。
+        # 为什么要和 _closed 分开：close() 是我们主动关闭；_dead 是连接不可用，
+        # 上层看到 dead 必须重建会话，而不是继续拿它收发（旧实现就是继续用，
+        # 结果 fetch 永远拿到空数据，桥接看起来"活着"却收不到任何消息）。
+        self._dead = False
         self._keepalive_thread: threading.Thread | None = None
         self._keepalive_stop: threading.Event | None = None
         self._tls = self._connect(timeout)
         self.rid = 2000
+
+    def alive(self) -> bool:
+        """连接是否还能用（未主动关闭、未因断链/心跳失败被标记为坏）。"""
+        return not self._closed and not self._dead
+
+    def _mark_dead(self, reason: str = "") -> None:
+        """标记连接不可用（幂等）。日志只在这里打一次，避免每轮刷屏。"""
+        if self._dead:
+            return
+        self._dead = True
+        if reason:
+            self._log("warning", f"连接已失效（{reason}），等待上层重建")
 
     # -- 连接与握手 ------------------------------------------------
 
@@ -162,10 +179,17 @@ class ImSession:
         while True:
             try:
                 chunk = self._tls.recv(65536)
-            except (TimeoutError, ssl.SSLError):
+            except TimeoutError:
                 break
+            except (ssl.SSLError, OSError) as exc:
+                # TLS/OS 级错误不是"暂时没数据"：连接已经不可用，必须让上层重建。
+                # 旧实现把它和超时一起吞掉，于是坏连接会被一直复用。
+                self._mark_dead(f"{type(exc).__name__}: {exc}")
+                raise ConnectionError(
+                    f"IM 连接读取失败：{type(exc).__name__}: {exc}") from exc
             if not chunk:
-                break
+                self._mark_dead("对端关闭连接")
+                raise ConnectionError("IM 连接已被对端关闭")
             buf += chunk
             if len(buf) < 2:
                 continue
@@ -175,6 +199,47 @@ class ImSession:
             if length is not None and start + length <= len(buf):
                 return buf[: start + length]
         return buf
+
+    def sync_fetch(self, request: bytes, *, idle_timeout: float = 6.0,
+                   max_bytes: int = 2097152) -> bytes:
+        """发一次同步拉取请求并读完多帧应答，返回原始字节。
+
+        为什么必须放到 ImSession 里做：拉取和心跳共用同一条 TLS 连接，
+        旧实现由调用方直接碰 `_tls`（不持 `_io_lock`），与心跳线程并发
+        send/recv 会让 OpenSSL 内部状态错乱 —— 实测表现为进程 SEGV/SIGABRT、
+        或者连接卡死到"只收空包"，之后再也收不到消息。
+
+        语义：
+        * 收到数据后继续读到「空闲超时」（服务端是多帧应答，只读一帧会丢消息）；
+        * 超时且**没收到任何数据** = 当前空闲，返回空 bytes（正常）；
+        * 对端关闭 / TLS/OS 错误 = 连接已坏：标记 dead 并抛 ConnectionError，
+          由 `_with_session` 重建会话（旧实现把这些异常全吞掉，永远不重建）。
+        """
+        with self._io_lock:
+            if self._closed or self._dead:
+                raise ConnectionError("IM 连接已关闭或失效")
+            self._tls.settimeout(idle_timeout)
+            try:
+                self._tls.sendall(request)
+            except (ssl.SSLError, OSError) as exc:
+                self._mark_dead(f"发送失败: {type(exc).__name__}: {exc}")
+                raise ConnectionError(
+                    f"IM 连接发送失败：{type(exc).__name__}: {exc}") from exc
+            buf = bytearray()
+            while len(buf) < max_bytes:
+                try:
+                    chunk = self._tls.recv(65536)
+                except TimeoutError:
+                    break                      # 空闲结束（可能一帧都没有）
+                except (ssl.SSLError, OSError) as exc:
+                    self._mark_dead(f"{type(exc).__name__}: {exc}")
+                    raise ConnectionError(
+                        f"IM 连接读取失败：{type(exc).__name__}: {exc}") from exc
+                if not chunk:
+                    self._mark_dead("对端关闭连接")
+                    raise ConnectionError("IM 连接已被对端关闭")
+                buf += chunk
+            return bytes(buf)
 
     def _fetch_and_set_key(self) -> None:
         # 取公钥：0x36 | len | tag1=RID
@@ -234,8 +299,9 @@ class ImSession:
     def send(self, cmd: int, payload: bytes, *, timeout: float = 6.0) -> Response | None:
         """发一条业务命令，返回解密后的响应（没有响应时返回 None）。"""
         with self._io_lock:             # 一问一答必须整体互斥，否则会读到别人的应答
-            if self._closed:
-                return None
+            if self._closed or self._dead:
+                # 坏连接不能继续用：抛出去让 `_with_session` 重建会话。
+                raise ConnectionError("IM 连接已关闭或失效")
             self._tls.sendall(build_frame(cmd, payload))
             frame = self._recv_frame(timeout)
         if not frame or frame[0] != MAGIC_BIZ:
@@ -271,15 +337,24 @@ class ImSession:
         所以这里只判断"有没有收到数据"，不解析 code。
         """
         with self._io_lock:
-            if self._closed:
+            if self._closed or self._dead:
                 return False
             try:
                 self.rid += 1
                 self._tls.sendall(
                     build_frame(7, tlv_int(1, self.rid) + tlv_int(2, int(time.time()))))
                 frame = self._recv_frame(timeout)
-                return bool(frame)
-            except Exception:
+                if not frame:
+                    # 心跳没回应：这条连接已经不可用。标记 dead 后调用方（保活线程）
+                    # 会退出；下一次拉取/发送会抛 ConnectionError 触发重建。
+                    self._mark_dead("心跳无响应")
+                    return False
+                return True
+            except TimeoutError:
+                self._mark_dead("心跳超时")
+                return False
+            except Exception:  # noqa: BLE001 任何心跳异常都视为连接已坏
+                self._mark_dead("心跳异常")
                 return False
 
     def start_keepalive(self, interval: float = 60.0) -> None:

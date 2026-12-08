@@ -747,17 +747,33 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin,
                         self._last_ok_read_ts = time.time()
                 # 连续无法读取任何东西（且不在聊天页/被弹窗挡住）-> 自愈
                 if not text and not own_recent:
-                    self._poll_fail_streak += 1
-                    # 停在别人聊天里时由上方的 B3 守卫负责导航回目标聊天；
-                    # 这里不再叠加一次"界面自愈"导航（两边同时点会互相打断）。
-                    if (not self._poll_chat_wrong
-                            and (self._poll_fail_streak in (6, 20)
-                                 or self._poll_fail_streak % 60 == 0)):
-                        with self._op_lock:
-                            state = self.xtc.recover(
-                                (self.cfg.get("target") or {}).get("xtc_contact", ""))
-                        self._log("info", f"轮询连续 {self._poll_fail_streak} 轮未读到消息，"
-                                          f"界面自愈: {state}")
+                    if not getattr(self.xtc, "uses_ui", True):
+                        # IM 直连模式**没有界面**：空闲时没有新消息是完全正常的，
+                        # 不能套用"读不到界面 -> 连续 N 轮就自愈"的 ADB 逻辑。
+                        # 旧实现在这里每 6 轮（约 12 秒）就 recover 一次 -> 空闲时
+                        # 每分钟左右重建一次 TLS 会话，既浪费又会与心跳线程并发
+                        # 收发同一条连接（OpenSSL 状态错乱，实测会 SEGV/卡死）。
+                        # 连接是否健康交给 IM 适配层自己判断：坏连接立即重建；
+                        # 长时间没有成功同步由看门狗（ensure_healthy）兜底。
+                        self._poll_fail_streak = 0
+                        health = getattr(self.xtc, "ensure_healthy", None)
+                        if callable(health):
+                            try:
+                                health()
+                            except Exception as e:  # noqa: BLE001 健康检查失败不影响下一轮
+                                self._log("warning", f"[IM] 连接健康检查异常: {e}")
+                    else:
+                        self._poll_fail_streak += 1
+                        # 停在别人聊天里时由上方的 B3 守卫负责导航回目标聊天；
+                        # 这里不再叠加一次"界面自愈"导航（两边同时点会互相打断）。
+                        if (not self._poll_chat_wrong
+                                and (self._poll_fail_streak in (6, 20)
+                                     or self._poll_fail_streak % 60 == 0)):
+                            with self._op_lock:
+                                state = self.xtc.recover(
+                                    (self.cfg.get("target") or {}).get("xtc_contact", ""))
+                            self._log("info", f"轮询连续 {self._poll_fail_streak} 轮未读到消息，"
+                                              f"界面自愈: {state}")
                 else:
                     self._poll_fail_streak = 0
                 is_cmd_text = bool(self._xtc_cmd_prefix and text

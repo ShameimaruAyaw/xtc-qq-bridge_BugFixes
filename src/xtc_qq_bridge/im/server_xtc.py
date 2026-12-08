@@ -138,6 +138,14 @@ class ServerXiaotiancai:
         self._last_fetch = 0.0
         self._fetch_interval = float(srv.get("fetch_interval", 2.0) or 2.0)
         self._pending: list[dict] = []
+        # 连接健康度：每次**成功**拉取（哪怕是空闲空包）都刷新；长时间没成功就重建会话。
+        # 旧实现没有这组状态，连接悄悄坏掉后 fetch 返回空、桥接看起来"活着"却再也收不到消息。
+        self._last_sync_ok = time.time()
+        self._sync_fail = 0
+        self._health_log_ts = 0.0
+        self._health_timeout = max(180.0, self._fetch_interval * 90.0)
+        # 重建退避：服务端持续不可用时，不要每次轮询都新建 TLS/登录（会打爆服务端）。
+        self._next_health_try = 0.0
         # 当前这条消息的类型与媒体地址（latest_kind / latest_sticker 用）
         self._current_kind = ""
         self._media_kind = "sticker"
@@ -210,8 +218,27 @@ class ServerXiaotiancai:
     def _ensure_session(self):
         from ..im.session import ImSession
 
-        if self._session is not None:
-            return self._session
+        with self._lock:
+            session = self._session
+            if session is not None and getattr(session, "alive", lambda: True)():
+                return session
+            if session is not None:
+                # 会话已被标记为坏（对端关闭/心跳失败/TLS 错误）：关掉重建。
+                # 这条日志是"长时间运行后收不到消息"问题的关键可观测点。
+                self.log("warning", "[IM] 连接已失效，正在重建会话")
+                try:
+                    session.close()
+                except Exception:
+                    pass
+                self._session = None
+            session = self._open_session()
+            self._session = session
+            return session
+
+    def _open_session(self):
+        """新建一条已握手、已启动保活的心跳连接（调用方负责持锁）。"""
+        from ..im.session import ImSession
+
         session = ImSession(log=lambda lvl, msg: self.log("info", f"[IM] {msg}"))
         code = session.login_from_config(self.cred)
         if code in (4200, 102400):
@@ -230,15 +257,17 @@ class ServerXiaotiancai:
         # 长连接保活：票据约 10 小时过期，但会话建立后不会因票据过期失效，
         # 心跳不断就不用重新登录，从而绕开"必须找客户端续票"的问题。
         session.start_keepalive(float(self._fetch_interval * 30) or 60.0)
-        self._session = session
+        self._last_sync_ok = time.time()
         return session
 
     def _with_session(self, fn):
         with self._lock:
             try:
                 return fn(self._ensure_session())
-            except Exception:
-                # 连接可能已断，重建一次
+            except Exception as exc:
+                # 连接可能已断，重建一次。旧实现这里静默重建，日志上看不出
+                # "到底发生了什么"；现在记一条 warning，方便排查收不到消息的时段。
+                self.log("warning", f"[IM] 请求失败（{type(exc).__name__}: {exc}），重建连接后重试")
                 try:
                     if self._session:
                         self._session.close()
@@ -246,6 +275,42 @@ class ServerXiaotiancai:
                     pass
                 self._session = None
                 return fn(self._ensure_session())
+
+    def _try_recover(self, reason: str) -> bool:
+        """带退避的重建（内部健康路径用）：失败后 30 秒内不再重试。"""
+        now = time.time()
+        if now < self._next_health_try:
+            return False
+        self._next_health_try = now + 30.0
+        self.log("warning", f"[IM] {reason}，重建会话")
+        ok = self.recover()
+        if not ok:
+            self.log("warning", "[IM] 重建会话失败，30 秒后重试")
+        return ok
+
+    def ensure_healthy(self) -> bool:
+        """连接健康看门狗（轮询空闲时调用）：坏连接/长期无成功同步就重建会话。
+
+        为什么需要：`fetch_messages` 成功但服务端连接已半死时，上层看到的是
+        "没有新消息"，不会触发任何恢复逻辑，于是桥接可以安静地聋掉好几个小时
+        （实测最长约 19 小时）。这里用"最近一次成功同步的时间"兜底：
+        超过 `_health_timeout`（默认 180 秒）就主动重建一次连接。
+        """
+        now = time.time()
+        with self._lock:
+            session = self._session
+            alive = session is not None and getattr(session, "alive", lambda: True)()
+            stale = (now - self._last_sync_ok) > self._health_timeout
+            if alive and not stale:
+                # 低频健康日志：有它才能从日志判断"桥接是活着还是聋了"。
+                if now - self._health_log_ts >= 1800:
+                    self._health_log_ts = now
+                    self.log("info", "[IM] 连接健康检查通过"
+                                     f"（最近一次同步 {now - self._last_sync_ok:.0f} 秒前）")
+                return True
+            reason = "连接已失效" if not alive else \
+                     f"已 {now - self._last_sync_ok:.0f} 秒没有成功同步"
+        return self._try_recover(f"健康检查失败（{reason}）")
 
     # ---------------------------------------------------------- 兼容接口
 
@@ -278,12 +343,15 @@ class ServerXiaotiancai:
 
     def recover(self, *args, **kwargs) -> bool:
         try:
-            if self._session:
-                self._session.close()
-        except Exception:
-            pass
-        self._session = None
-        return self.login_state(force=True) == LOGGED_IN
+            with self._lock:
+                if self._session:
+                    self._session.close()
+                self._session = None
+                self._ensure_session()
+            return True
+        except Exception as exc:  # noqa: BLE001 重建失败由调用方稍后重试
+            self.log("warning", f"[IM] 重建连接失败：{exc}")
+            return False
 
     def app_state(self, *args, **kwargs) -> str:
         return STATE_CHAT if self._current_peer else STATE_LIST
@@ -359,7 +427,23 @@ class ServerXiaotiancai:
         if not self._current_peer:
             self.log("warning", "IM 模式未打开会话，无法发送")
             return False
-        code = self._with_session(lambda s: s.send_text(self._current_peer, text, self.cred))
+        try:
+            code = self._with_session(
+                lambda s: s.send_text(self._current_peer, text, self.cred))
+        except Exception as exc:  # noqa: BLE001 连接问题：重建后重试一次
+            self.log("warning", f"[IM] 发送异常（{type(exc).__name__}: {exc}），重建连接后重试")
+            code = None
+        if code != 200:
+            # 连接可能已经坏了（旧实现直接报失败，下一次拉取仍用坏连接）。
+            # 重建一次再试；成功与否都只影响这一条，不会阻塞后续消息。
+            self.log("warning", f"[IM] 发送失败 code={code}，重建连接后重试一次")
+            try:
+                if self.recover():
+                    code = self._with_session(
+                        lambda s: s.send_text(self._current_peer, text, self.cred))
+            except Exception as exc:  # noqa: BLE001
+                self.log("warning", f"[IM] 重试发送异常：{type(exc).__name__}: {exc}")
+                code = None
         if code == 200:
             self.log("info", f"[IM] 已发送 -> {self._current_contact}（{len(text)} 字）")
             return True
@@ -374,8 +458,14 @@ class ServerXiaotiancai:
         now = time.time()
         if now - self._last_fetch >= self._fetch_interval:
             self._last_fetch = now
+            # 会话已坏就先重建，别拿坏连接去拉（fetch 也会抛，但这里能少一轮空转）。
+            session = self._session
+            if session is not None and not getattr(session, "alive", lambda: True)():
+                self._try_recover("拉取前发现连接已失效")
             try:
                 msgs, key = self.fetch_messages(sync_key=self._sync_key)
+                self._sync_fail = 0
+                self._last_sync_ok = time.time()
                 if key and key != self._sync_key:
                     self._sync_key = key
                     self._save_sync_key(key)
@@ -383,8 +473,13 @@ class ServerXiaotiancai:
                 for m in msgs:
                     if m not in self._pending:
                         self._pending.append(m)
-            except Exception as exc:  # noqa: BLE001 网络抖动不致命
-                self.log("warning", f"[IM] 拉取消息失败：{exc}")
+            except Exception as exc:  # noqa: BLE001 网络抖动不致命，但要能自愈
+                self._sync_fail += 1
+                self.log("warning", f"[IM] 拉取消息失败（第 {self._sync_fail} 次）：{exc}")
+                # 连续失败/连接已坏：重建一次；重建后仍失败就留给看门狗下一轮再试。
+                if self._sync_fail >= 2 or not getattr(session, "alive", lambda: True)():
+                    self._try_recover("连续拉取失败")
+                    self._sync_fail = 0
         if not self._pending:
             self._current_kind = ""
             self._media_url = ""
@@ -646,32 +741,19 @@ class ServerXiaotiancai:
         from .session import build_frame, tlv_int
 
         rid = 100000 + int(time.time()) % 100000
+        request = build_frame(
+            12,
+            tlv_int(1, rid)
+            + tlv_int(11, int(self.cred["im_sender_account_id"]))
+            + tlv_int(12, int(self.cred["im_regist_id"]))
+            + tlv_int(13, int(sync_key))
+            + tlv_int(14, int(limit)),
+        )
 
-        def _pull(session):
-            session._tls.sendall(
-                build_frame(
-                    12,
-                    tlv_int(1, rid)
-                    + tlv_int(11, int(self.cred["im_sender_account_id"]))
-                    + tlv_int(12, int(self.cred["im_regist_id"]))
-                    + tlv_int(13, int(sync_key))
-                    + tlv_int(14, int(limit)),
-                )
-            )
-            # 同步应答是**多帧**的：必须持续读到空闲，只读一帧会丢掉后续消息
-            buf = b""
-            session._tls.settimeout(6.0)
-            try:
-                while len(buf) < 2097152:
-                    chunk = session._tls.recv(65536)
-                    if not chunk:
-                        break
-                    buf += chunk
-            except Exception:
-                pass
-            return buf
-
-        raw = self._with_session(_pull) or b""
+        # 同步应答是**多帧**的：必须持续读到空闲，只读一帧会丢掉后续消息；
+        # 收发统一走 `ImSession.sync_fetch`（持 IO 锁 + 区分空闲/断链），
+        # 不再由这里直接碰 `_tls`（与心跳线程并发会把 OpenSSL 状态搞坏）。
+        raw = self._with_session(lambda session: session.sync_fetch(request)) or b""
         key = b"0123456789abcdef"
         out: list[dict] = []
         next_key = sync_key
