@@ -46,11 +46,42 @@ class _FakeProvider:
         return types.SimpleNamespace(completion_text=f"{self.reply_prefix}{prompt}")
 
 
+class _FakePersonaManager:
+    """假的 AstrBot PersonaManager：覆盖按名称查、默认人格两个路径。"""
+
+    def __init__(self):
+        self.personas_v3 = [
+            {
+                "name": "猫娘",
+                "prompt": "你是猫娘",
+                "begin_dialogs": [],
+                "_begin_dialogs_processed": [
+                    {"role": "user", "content": "开场白", "_no_save": True},
+                    {"role": "assistant", "content": "喵", "_no_save": True},
+                ],
+            },
+            {"name": "default", "prompt": "你是默认助手",
+             "begin_dialogs": [], "_begin_dialogs_processed": []},
+        ]
+        self.default_calls = 0
+
+    def get_persona_v3_by_id(self, name):
+        return next((p for p in self.personas_v3 if p["name"] == name), None)
+
+    async def get_default_persona_v3(self, umo=None):
+        self.default_calls += 1
+        return self.get_persona_v3_by_id("default")
+
+    async def get_persona(self, persona_id):
+        raise ValueError(f"Persona with ID {persona_id} does not exist.")
+
+
 class _FakeContext:
-    """只提供插件 AI 适配层需要的 `get_using_provider()`。"""
+    """插件 AI 适配层需要的上下文：对话模型 + AstrBot 人格管理。"""
 
     def __init__(self, provider):
         self._provider = provider
+        self.persona_manager = _FakePersonaManager()
 
     def get_using_provider(self):
         return self._provider
@@ -120,9 +151,59 @@ class AIContractTests(unittest.IsolatedAsyncioTestCase):
             client = PluginClient(f"http://127.0.0.1:{port}", "token-3")
             result = await asyncio.to_thread(client.ai_chat, "讲个笑话", timeout=10)
             self.assertTrue(result.get("ok"), result)
-            self.assertEqual(provider.calls[-1]["system_prompt"], "你是一个温和的儿童助手")
+            # 默认人格的 prompt 会拼在 ai_system_prompt 前面（AstrBot 原版组合方式）。
+            self.assertTrue(
+                provider.calls[-1]["system_prompt"].endswith("你是一个温和的儿童助手"),
+                repr(provider.calls[-1]["system_prompt"]))
         finally:
             await plugin.terminate()
+
+
+    async def test_persona_by_name_and_channel_context(self):
+        """桥接指定人格 + 渠道说明：插件按名称取人格、去内部键前插开场白、拼系统提示。"""
+        client = PluginClient(self.base_url, "contract-token")
+        channel = "渠道说明：来自小天才手表；已知 QQ 群：472805002"
+        result = await asyncio.to_thread(
+            client.ai_chat, "你好", persona="猫娘",
+            channel_context=channel, timeout=10)
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual(result.get("persona"), "猫娘")
+        call = self.provider.calls[-1]
+        self.assertEqual(call["system_prompt"], "你是猫娘\n\n" + channel)
+        self.assertEqual(call["contexts"][:2], [
+            {"role": "user", "content": "开场白"},
+            {"role": "assistant", "content": "喵"},
+        ])
+
+    async def test_invalid_persona_reports_available_names(self):
+        """人格名写错必须失败并列出可用名单，不能静默用默认人格。"""
+        client = PluginClient(self.base_url, "contract-token")
+        before = len(self.provider.calls)
+        result = await asyncio.to_thread(
+            client.ai_chat, "你好", persona="不存在的人格", timeout=10)
+        self.assertFalse(result.get("ok"), result)
+        error = str(result.get("error") or "")
+        self.assertIn("找不到", error)
+        self.assertIn("猫娘", error)
+        self.assertEqual(len(self.provider.calls), before, "写错人格不应调用模型")
+
+    async def test_default_persona_used_when_not_specified(self):
+        """不指定人格时使用 AstrBot 默认人格（get_default_persona_v3(None)）。"""
+        client = PluginClient(self.base_url, "contract-token")
+        result = await asyncio.to_thread(client.ai_chat, "hi", timeout=10)
+        self.assertTrue(result.get("ok"), result)
+        self.assertGreaterEqual(self.plugin.context.persona_manager.default_calls, 1)
+        self.assertEqual(self.provider.calls[-1]["system_prompt"], "你是默认助手")
+
+    async def test_long_message_rejected(self):
+        """输入超过 4000 字：插件返回业务失败，不调用模型。"""
+        client = PluginClient(self.base_url, "contract-token")
+        before = len(self.provider.calls)
+        result = await asyncio.to_thread(
+            client.ai_chat, "长" * 4001, timeout=10)
+        self.assertFalse(result.get("ok"), result)
+        self.assertIn("上限 4000", str(result.get("error") or ""))
+        self.assertEqual(len(self.provider.calls), before)
 
 
 def main() -> int:
