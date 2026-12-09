@@ -57,9 +57,17 @@ class AIChatMixin:
         self._ai_history_enabled = self._ai_cfg_bool(cfg, "history", True)
         self._ai_history_max = self._ai_cfg_int(cfg, "history_max_messages", 20, 1, 200)
         self._ai_timeout = self._ai_cfg_float(cfg, "timeout", 60.0, 5.0, 120.0)
-        self._ai_max_reply = self._ai_cfg_int(cfg, "max_reply_chars", 900, 1, 4000)
+        # 语义是「一次 AI 回复的总字数上限」：超出后截断并说明，写回手表时再由
+        # `_reply_ai_text` 按单条上限分条。默认 1800 = 默认单条 900 的两条。
+        self._ai_max_reply = self._ai_cfg_int(cfg, "max_reply_chars", 1800, 1, 8000)
         sid = str(cfg.get("session_id") or "").strip()
         self._ai_session_id = sid or self._AI_DEFAULT_SESSION
+        # AstrBot 人格：名称或 ID，留空 = AstrBot 配置的默认人格。
+        # 桥接不做任何校验，原样交给插件解析（人格在 AstrBot 侧，桥接看不到列表）。
+        self._ai_persona = str(cfg.get("persona") or "").strip()
+        # 可选的补充渠道说明，追加到自动生成的渠道上下文末尾。
+        self._ai_channel_hint = str(cfg.get("channel_hint") or "").strip()
+        self._ai_channel_context = self._build_ai_channel_context()
 
         fwd = self.cfg.get("forward") if isinstance(self.cfg, dict) else None
         fwd = fwd if isinstance(fwd, dict) else {}
@@ -198,13 +206,30 @@ class AIChatMixin:
             except Exception as e:  # noqa: BLE001 历史读失败按无上下文继续
                 self._log("warning", f"[AI对话] 读取上下文失败（按无上下文继续）: {e}")
         self._log("debug", f"[AI对话] 请求插件: session={self._ai_session_id!r} "
-                           f"contexts={len(contexts)} timeout={self._ai_timeout:.0f}s")
+                           f"contexts={len(contexts)} timeout={self._ai_timeout:.0f}s "
+                           f"persona={self._ai_persona!r}")
         try:
             resp = self._ai_client.ai_chat(
                 text,
                 session_id=self._ai_session_id,
                 contexts=contexts,
-                timeout=self._ai_timeout)
+                timeout=self._ai_timeout,
+                persona=self._ai_persona,
+                channel_context=self._ai_channel_context)
+        except TypeError:
+            # 兼容旧插件客户端/第三方实现：没有 persona/channel_context 参数时
+            # 退回旧调用，AI 至少能用（只是拿不到人格与渠道说明）。
+            self._log("warning", "[AI对话] 插件客户端不支持 persona/channel_context，"
+                                 "已退回旧请求格式")
+            try:
+                resp = self._ai_client.ai_chat(
+                    text,
+                    session_id=self._ai_session_id,
+                    contexts=contexts,
+                    timeout=self._ai_timeout)
+            except Exception as e:  # noqa: BLE001
+                self._log("error", f"[AI对话] 请求插件异常: {type(e).__name__}: {e}")
+                resp = None
         except Exception as e:  # noqa: BLE001 客户端异常按"连不上插件"处理
             self._log("error", f"[AI对话] 请求插件异常: {type(e).__name__}: {e}")
             resp = None
@@ -222,15 +247,25 @@ class AIChatMixin:
             self._log("error", f"[AI对话] 失败：{reason}（用时 {elapsed:.1f}s）")
             self._reply_ai_text(f"AI 对话失败：{reason}")
             return
+        used_persona = str(resp.get("persona") or "").strip()
+        if used_persona:
+            # 插件知道自己实际用了哪个人格（名称或 ID）；桥接只负责记一行日志。
+            self._log("info", f"[AI对话] 使用人格: {used_persona}")
         reply = str(resp.get("reply") or "").strip()
         if not reply:
             self._log("error", f"[AI对话] 失败：AI 回复为空（用时 {elapsed:.1f}s）")
             self._reply_ai_text("AI 对话失败：AI 回复为空")
             return
         if len(reply) > self._ai_max_reply:
-            # 聊天输入框本身也有上限（_reply_into_xtc 的 900 字），先按配置截断并说明来源，
-            # 避免用户以为 AI 只说了半句话。
-            reply = reply[:self._ai_max_reply] + "（回复过长，已截断）"
+            # `_ai_max_reply` 是**总字数上限**（默认 1800）；这里先截断并说明，
+            # 写回手表时再由 `_reply_ai_text` 按单条上限分条发送。
+            marker = "（回复过长，已截断）"
+            keep = self._ai_max_reply - len(marker)
+            if keep > 0:
+                reply = reply[:keep] + marker
+            else:
+                # 上限比说明文字还短：只留截断后的正文，保证不超过配置的上限
+                reply = reply[:self._ai_max_reply]
 
         # 只有成功才写历史：失败/空回复不应该污染下一轮的上下文。
         if hist is not None and not self._ai_stop.is_set():
@@ -244,21 +279,126 @@ class AIChatMixin:
         self._reply_ai_text(reply)
 
     def _reply_ai_text(self, text: str) -> bool:
-        """把 AI 结果写回小天才聊天；失败隔 2 秒重试一次，仍失败只记 error。"""
-        ok = False
+        """把 AI 结果写回小天才聊天：按单条上限分条，每段各自重试一次。
+
+        为什么不是整段重试：第 2 段失败时重发第 1 段会让用户看到前文重复，
+        所以逐段发送、逐段重试（失败段只重试自己）；某段仍失败就停，后续段不再发。
+        """
         try:
-            ok = bool(self._reply_into_xtc(text))
-        except Exception as e:  # noqa: BLE001 发送异常不能让工作线程死掉
-            self._log("warning", f"[AI对话] 写回聊天异常: {e}")
-        if ok:
-            return True
-        self._log("warning", "[AI对话] 写回聊天失败，2 秒后重试一次")
-        time.sleep(2)
-        try:
-            ok = bool(self._reply_into_xtc(text))
-        except Exception as e:  # noqa: BLE001
-            self._log("warning", f"[AI对话] 重试写回聊天异常: {e}")
+            limit = int(getattr(self, "_xtc_max_text_chars", 900) or 900)
+        except (TypeError, ValueError):
+            limit = 900
+        chunks = split_xtc_text(str(text or ""), limit)
+        if not chunks:
+            self._log("warning", "[AI对话] 回复为空，未写回聊天")
+            return False
+        total = len(chunks)
+        for idx, chunk in enumerate(chunks, 1):
             ok = False
-        if not ok:
-            self._log("error", "[AI对话] 回复写入小天才聊天失败（已重试一次）")
-        return ok
+            try:
+                ok = bool(self._reply_into_xtc(chunk))
+            except Exception as e:  # noqa: BLE001 发送异常不能让工作线程死掉
+                self._log("warning", f"[AI对话] 写回聊天异常"
+                                     + (f"（第 {idx}/{total} 段）" if total > 1 else "")
+                                     + f": {e}")
+            if not ok:
+                self._log("warning", f"[AI对话] 写回聊天失败"
+                                     + (f"（第 {idx}/{total} 段）" if total > 1 else "")
+                                     + "，2 秒后重试一次")
+                time.sleep(2)
+                try:
+                    ok = bool(self._reply_into_xtc(chunk))
+                except Exception as e:  # noqa: BLE001
+                    self._log("warning", f"[AI对话] 重试写回聊天异常"
+                                         + (f"（第 {idx}/{total} 段）" if total > 1 else "")
+                                         + f": {e}")
+                    ok = False
+            if not ok:
+                self._log("error", f"[AI对话] 第 {idx}/{total} 段回复写入小天才聊天失败"
+                                   "（已重试一次），后续段不再发送")
+                return False
+        return True
+
+    # ------------------------------------------------------------------ 渠道上下文
+    @staticmethod
+    def _ctx_id_values(value, cap: int = 10) -> list[str]:
+        """把配置里的号码字段归一成去重字符串列表（str/int/列表都接受，最多 cap 个）。
+
+        只用于给 AI 的渠道说明：写错类型时宁可少列几个号，也不让整段上下文生成失败。
+        """
+        if value is None:
+            return []
+        if isinstance(value, str):
+            items = [value]
+        elif isinstance(value, (list, tuple)):
+            items = list(value)
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            items = [value]
+        else:
+            return []
+        out: list[str] = []
+        for item in items:
+            s = str(item).strip()
+            if s and s not in out:
+                out.append(s)
+                if len(out) >= cap:
+                    break
+        return out
+
+    def _build_ai_channel_context(self) -> str:
+        """生成给模型的渠道说明，回答"小天才端为什么不知道 QQ 群号"这类问题。
+
+        背景：小天才聊天里的 AI 请求走的是 QQ 机器人插件，但用户是在手表上打字。
+        模型很容易把上下文当成 QQ 群聊、去读 QQ 会话或编造群号；这里明确告诉它
+        当前渠道、已知的 QQ 目标（配置里的转发目标与白名单）以及 QQ 专属能力的边界。
+        总长控制在 800 字以内（极端配置下逐步压缩号码列表，别把系统提示撑爆）。
+        """
+        cfg = self.cfg if isinstance(self.cfg, dict) else {}
+        target = cfg.get("target")
+        target = target if isinstance(target, dict) else {}
+        webhook = cfg.get("webhook")
+        webhook = webhook if isinstance(webhook, dict) else {}
+        contact = str(target.get("xtc_contact") or "").strip()
+        # 四个来源各最多列 10 个；去重是为了同一号码同时出现在目标与白名单时不重复。
+        groups_def = [
+            ("QQ 私聊目标", self._ctx_id_values(target.get("qq_private"))),
+            ("QQ 群目标", self._ctx_id_values(target.get("qq_group"))),
+            ("接收白名单私聊号", self._ctx_id_values(webhook.get("allow_from"))),
+            ("接收白名单群号", self._ctx_id_values(webhook.get("allow_groups"))),
+        ]
+        hint = str(getattr(self, "_ai_channel_hint", "") or "").strip()
+        if len(hint) > 200:
+            # 补充说明过长时只留前 200 字：整段上下文有 800 字硬上限，
+            # 不能为了一句自定义说明把渠道边界与号码列表挤掉。
+            hint = hint[:199] + "…"
+        header = ("渠道说明：本次对话来自小天才手表 App 的聊天窗口"
+                  + (f"（对话对象昵称：{contact}）" if contact else "")
+                  + "，不是 QQ 群聊或 QQ 私聊。")
+        guidance = ("QQ 专属能力（读取 QQ 会话上下文、按群号 @ 提醒、查询其它群信息等）"
+                    "在小天才端不可用；被问到时应说明该限制，并建议到 QQ 端操作；"
+                    "若问的是上面已列出的号码，可直接如实回答。")
+        # 极端配置（四个列表都填满且号码很长）可能超过 800 字：按 10 -> 5 -> 3 -> 1
+        # 逐级压缩号码列表，优先保住渠道身份、能力边界与补充说明。
+        text = ""
+        for cap in (10, 5, 3, 1):
+            lines = [header]
+            known: list[str] = []
+            for label, values in groups_def:
+                if not values:
+                    continue
+                shown = "、".join(values[:cap])
+                if len(values) > cap:
+                    shown += "…"
+                known.append(f"{label}：{shown}")
+            if known:
+                lines.append("桥接已配置的已知 QQ 目标：")
+                lines.extend(known)
+            else:
+                lines.append("桥接未配置已知 QQ 目标，请勿编造 QQ 群号或私聊号。")
+            lines.append(guidance)
+            if hint:
+                lines.append("补充说明：" + hint)
+            text = "\n".join(lines)
+            if len(text) <= 800:
+                return text
+        return text[:800]

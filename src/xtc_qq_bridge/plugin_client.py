@@ -231,12 +231,16 @@ class PluginClient:
         })
 
     def ai_chat(self, message: str, session_id: str = "",
-                contexts: list | None = None, timeout: float = 60.0) -> dict | None:
+                contexts: list | None = None, timeout: float = 60.0,
+                persona: str = "", channel_context: str = "") -> dict | None:
         """把问题交给插件里的 AstrBot AI，返回 {ok, reply} / {ok, error}。
 
         接口契约（与插件侧 /api/ai_chat 严格一致）：
-        请求 {"message", "session_id", "contexts": [{"role","content"}], "timeout"}；
-        响应 HTTP 200 {"ok": true, "reply": "..."} 或 {"ok": false, "error": "..."}。
+        请求 {"message", "session_id", "contexts": [{"role","content"}], "timeout"}
+        + 可选 "persona"（AstrBot 人格名称或 ID）与 "channel_context"（渠道说明）；
+        空字符串时**不传**这两个字段，保持与旧插件的兼容。
+        响应 HTTP 200 {"ok": true, "reply": "...", "persona": "..."}（persona 可缺省）
+        或 {"ok": false, "error": "..."}。
         插件未就绪时可能是 HTTP 503 / 连不上，`_post` 统一返回 None，由调用方转成
         "AI 对话失败：..." 写回聊天。HTTP 超时比 AI 等待时间多留 10 秒，避免
         "AI 已经答完、插件还在回包"被误判成超时。
@@ -255,9 +259,16 @@ class PluginClient:
                 if not role or content is None:
                     continue
                 clean.append({"role": role, "content": str(content)})
-        return self._post("/api/ai_chat", {
+        payload = {
             "message": str(message or ""),
             "session_id": str(session_id or ""),
             "contexts": clean,
             "timeout": wait,
-        }, timeout=wait + 10.0)
+        }
+        persona = str(persona or "").strip()
+        if persona:
+            payload["persona"] = persona
+        channel_context = str(channel_context or "").strip()
+        if channel_context:
+            payload["channel_context"] = channel_context
+        return self._post("/api/ai_chat", payload, timeout=wait + 10.0)

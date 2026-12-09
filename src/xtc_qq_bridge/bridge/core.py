@@ -61,6 +61,14 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin,
             self._log("debug", f"历史媒体仓库初始化失败（历史里将看不到图片）: {e}")
             self.media_store = None
         self._poll_interval = float((cfg.get("xiaotiancai") or {}).get("check_interval", 2))
+        # 发往手表的单条文字上限：超出不再静默截断，而是由 shared.split_xtc_text
+        # 自动拆成多条发送。夹取 50..4000，避免误写 0 无限碎段、或写太大导致发送失败。
+        try:
+            _xtc_max_chars = int(
+                (cfg.get("xiaotiancai") or {}).get("max_text_chars", 900))
+        except (TypeError, ValueError):
+            _xtc_max_chars = 900
+        self._xtc_max_text_chars = max(50, min(_xtc_max_chars, 4000))
         self._heartbeat_interval = float((cfg.get("adb") or {}).get("heartbeat_interval", 10))
         self._login_check_interval = float(
             (cfg.get("xiaotiancai") or {}).get("login_check_interval", 600))

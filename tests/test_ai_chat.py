@@ -5,8 +5,10 @@
 * AIChatHistory 的追加/裁剪/持久化/清空/多会话隔离/容量上限；
 * PluginClient.ai_chat 的 URL、鉴权头、JSON 载荷与失败返回；
 * `/小天才 对话` 的命令分发（入队、用法、清空、未启用/非插件模式）；
-* 工作线程一轮：成功写历史、失败不写历史、超长回复截断、异常不杀线程；
-* 配置默认值（enabled/history 默认 true）与 history=false 不创建文件。
+* 工作线程一轮：成功写历史、失败不写历史、超长回复截断并按单条上限分条、
+  persona/channel_context 透传、异常不杀线程；
+* 配置默认值（enabled/history 默认 true、max_reply_chars 默认 1800）与
+  history=false 不创建文件。
 
 用法：python3 -B tests/test_ai_chat.py
 """
@@ -31,6 +33,7 @@ except Exception:  # noqa: BLE001
 from xtc_qq_bridge import runtime_paths  # noqa: E402
 from xtc_qq_bridge.ai_history import AIChatHistory  # noqa: E402
 from xtc_qq_bridge.bridge.ai_chat import AIChatMixin  # noqa: E402
+from xtc_qq_bridge.bridge import ai_chat as ai_chat_mod  # noqa: E402
 from xtc_qq_bridge.bridge.commands import CommandMixin  # noqa: E402
 from xtc_qq_bridge.bridge.history import HistoryMixin  # noqa: E402
 from xtc_qq_bridge import plugin_client as plugin_client_mod  # noqa: E402
@@ -71,10 +74,13 @@ class _FakeAI:
         self.calls: list[dict] = []
         self.lock = threading.Lock()
 
-    def ai_chat(self, message, session_id="", contexts=None, timeout=60.0):
+    def ai_chat(self, message, session_id="", contexts=None, timeout=60.0,
+                persona="", channel_context=""):
         with self.lock:
             self.calls.append({"message": message, "session_id": session_id,
-                               "contexts": list(contexts or []), "timeout": timeout})
+                               "contexts": list(contexts or []), "timeout": timeout,
+                               "persona": persona,
+                               "channel_context": channel_context})
             result = self.results.pop(0) if self.results else {"ok": False,
                                                                "error": "无预设结果"}
         if isinstance(result, BaseException):
@@ -96,6 +102,12 @@ class _Harness(CommandMixin, AIChatMixin, HistoryMixin):
         self._log_seen: dict[str, float] = {}
         self.replies: list[str] = []
         self.reply_ok = True
+        # 模拟 core.__init__ 的读取/夹取（AIChatMixin 自己不管这个配置）
+        try:
+            limit = int((self.cfg.get("xiaotiancai") or {}).get("max_text_chars", 900))
+        except (TypeError, ValueError):
+            limit = 900
+        self._xtc_max_text_chars = max(50, min(limit, 4000))
         self._init_ai_chat()
 
     def _reply_into_xtc(self, text: str) -> bool:
@@ -139,12 +151,18 @@ def new_data_dir() -> Path:
     return d
 
 
-def _cfg(**ai_cfg) -> dict:
-    return {
+def _cfg(max_text_chars=None, **ai_cfg) -> dict:
+    cfg = {
         "forward": {"mode": "plugin",
                     "plugin": {"base_url": "http://127.0.0.1:11452", "token": "tok"}},
         "ai_chat": ai_cfg,
+        # 渠道上下文用例要能验证号码确实来自配置
+        "target": {"xtc_contact": "小宝", "qq_private": "10001", "qq_group": "20002"},
+        "webhook": {"allow_from": ["30003"], "allow_groups": ["40004"]},
     }
+    if max_text_chars is not None:
+        cfg["xiaotiancai"] = {"max_text_chars": max_text_chars}
+    return cfg
 
 
 def wait_until(pred, timeout: float = 5.0) -> bool:
@@ -232,7 +250,8 @@ def test_plugin_client() -> None:
         c = PluginClient(base_url="http://127.0.0.1:11452/", token="tok")
         out = c.ai_chat("在吗", session_id="s1",
                         contexts=[{"role": "user", "content": "上一句"},
-                                  {"bad": "忽略"}], timeout=12)
+                                  {"bad": "忽略"}], timeout=12,
+                        persona="小暖", channel_context="来自手表")
         req = captured.get("req")
         check("ai_chat 返回插件 JSON", out == {"ok": True, "reply": "你好呀"}, str(out))
         check("ai_chat 请求 /api/ai_chat",
@@ -250,6 +269,9 @@ def test_plugin_client() -> None:
               str(payload.get("contexts")))
         check("ai_chat 请求体 timeout", payload.get("timeout") == 12,
               str(payload.get("timeout")))
+        check("ai_chat 请求体 persona", payload.get("persona") == "小暖", str(payload))
+        check("ai_chat 请求体 channel_context",
+              payload.get("channel_context") == "来自手表", str(payload))
         check("ai_chat HTTP 超时 = timeout+10", captured.get("timeout") == 22,
               str(captured.get("timeout")))
     finally:
@@ -257,12 +279,17 @@ def test_plugin_client() -> None:
 
     # ok=false：原样把插件错误交给调用方
     def fake_fail(req, timeout=None):
+        captured["req"] = req
         return _Resp({"ok": False, "error": "模型忙"})
 
     try:
         plugin_client_mod.urllib.request.urlopen = fake_fail
         out = PluginClient(base_url="http://127.0.0.1:1", token="tok").ai_chat("x")
         check("ai_chat 返回 ok=false", out == {"ok": False, "error": "模型忙"}, str(out))
+        payload = json.loads((captured.get("req").data or b"{}").decode("utf-8"))
+        check("persona/channel_context 为空时不传字段",
+              "persona" not in payload and "channel_context" not in payload,
+              str(payload))
     finally:
         plugin_client_mod.urllib.request.urlopen = orig
 
@@ -312,8 +339,26 @@ def test_commands() -> None:
     check("配置默认 history=true", br._ai_history_enabled is True)
     check("配置默认值",
           br._ai_history_max == 20 and br._ai_timeout == 60.0
-          and br._ai_max_reply == 900 and br._ai_session_id == "xtc-watch-ai",
+          and br._ai_max_reply == 1800 and br._ai_session_id == "xtc-watch-ai",
           f"{br._ai_history_max}/{br._ai_timeout}/{br._ai_max_reply}/{br._ai_session_id}")
+    check("默认不使用自定义人格（留空 = AstrBot 默认）", br._ai_persona == "")
+    ctx = br._ai_channel_context
+    check("渠道上下文说明来自小天才手表", "小天才手表" in ctx and "不是 QQ" in ctx, ctx[:120])
+    check("渠道上下文含对话对象昵称", "小宝" in ctx, ctx[:160])
+    check("渠道上下文含配置的 QQ 目标/白名单",
+          all(x in ctx for x in ("10001", "20002", "30003", "40004")), ctx)
+    check("渠道上下文含 QQ 能力边界说明", "无法" in ctx or "不可用" in ctx, ctx)
+    check("渠道上下文长度 <= 800", len(ctx) <= 800, str(len(ctx)))
+
+    brp = _Harness(_cfg(persona="温柔姐姐", channel_hint="家长在旁边"))
+    check("persona 配置读取", brp._ai_persona == "温柔姐姐", brp._ai_persona)
+    check("channel_hint 追加到上下文", "家长在旁边" in brp._ai_channel_context,
+          brp._ai_channel_context[-80:])
+
+    # 完全没配置 QQ 目标时要明确说"未配置"，不能编造号码
+    brn = _Harness({"forward": {"mode": "log"}, "ai_chat": {}})
+    check("未配置 QQ 目标时如实说明",
+          "未配置" in brn._ai_channel_context, brn._ai_channel_context)
 
     check("帮助列表含 对话", "对话" in br._xtc_usage(), br._xtc_usage())
     check("对话 帮助写回成功", br._do_cmd_job("/小天才 帮助") is True)
@@ -390,6 +435,11 @@ def test_worker() -> None:
         check("请求带 session_id/timeout",
               fake.calls[0]["session_id"] == "xtc-watch-ai"
               and fake.calls[0]["timeout"] == 60.0)
+        check("首次请求 persona 为空（用 AstrBot 默认人格）",
+              fake.calls[0]["persona"] == "", str(fake.calls[0]["persona"]))
+        check("首次请求带渠道上下文",
+              "小天才手表" in fake.calls[0]["channel_context"],
+              fake.calls[0]["channel_context"][:100])
 
         check("第二轮入队", br.fetch_ai_chat("继续") is None)
         check("第二轮已回复", wait_until(lambda: len(br.replies) >= 2, 5))
@@ -445,21 +495,91 @@ def test_worker() -> None:
     finally:
         br4._stop_ai_chat()
 
-    # 超长回复截断
+    # 逐段发送：默认 1800 总上限 + 900 单条上限 -> 2 段
     new_data_dir()
-    br5 = _Harness(_cfg(max_reply_chars=50))
-    br5._ai_client = _FakeAI([{"ok": True, "reply": "x" * 200}])
+    br5 = _Harness(_cfg())
+    br5._ai_client = _FakeAI([{"ok": True, "reply": "x" * 2000}])
     br5._start_ai_chat()
     try:
         br5.fetch_ai_chat("长一点")
-        check("超长回复已写回", wait_until(lambda: bool(br5.replies), 5))
-        reply = br5.replies[-1]
-        check("按 max_reply_chars 截断", reply.startswith("x" * 50), reply[:60])
-        check("截断带说明", "截断" in reply, reply[-30:])
-        check("截断后长度合理",
-              len(reply) <= 50 + len("（回复过长，已截断）"), str(len(reply)))
+        marker = "（回复过长，已截断）"
+        check("超长回复已分条写回", wait_until(lambda: len(br5.replies) >= 2, 5),
+              str(len(br5.replies)))
+        chunks = list(br5.replies)
+        check("默认总上限 1800 + 单条 900 -> 2 段", len(chunks) == 2, str(len(chunks)))
+        check("每段不超过单条上限", all(len(c) <= 900 for c in chunks),
+              str([len(c) for c in chunks]))
+        full = "".join(chunks)
+        check("截断后总长 = max_reply_chars", len(full) == 1800, str(len(full)))
+        check("末尾带截断说明", full.endswith(marker), full[-20:])
+        rows = br5._ai_history.recent(br5._ai_session_id)
+        check("历史存截断后的总文本", rows[-1]["content"] == full,
+              str(rows[-1])[:80])
     finally:
         br5._stop_ai_chat()
+
+    # 自定义上限：300 字总上限、100 字单条 -> 3 段
+    new_data_dir()
+    br5b = _Harness(_cfg(max_reply_chars=300, max_text_chars=100))
+    br5b._ai_client = _FakeAI([{"ok": True, "reply": "y" * 500}])
+    br5b._start_ai_chat()
+    try:
+        br5b.fetch_ai_chat("再长一点")
+        check("自定义上限分 3 段", wait_until(lambda: len(br5b.replies) >= 3, 5),
+              str(len(br5b.replies)))
+        chunks = list(br5b.replies)
+        check("3 段且每段 <=100",
+              len(chunks) == 3 and all(len(c) <= 100 for c in chunks),
+              str([len(c) for c in chunks]))
+        check("拼接后长度 = 总上限", len("".join(chunks)) == 300,
+              str(len("".join(chunks))))
+    finally:
+        br5b._stop_ai_chat()
+
+    # 人格透传 + 插件返回的实际人格写日志
+    new_data_dir()
+    brp = _Harness(_cfg(persona="温柔姐姐"))
+    fakep = _FakeAI([{"ok": True, "reply": "好", "persona": "温柔姐姐"}])
+    brp._ai_client = fakep
+    brp._start_ai_chat()
+    try:
+        brp.fetch_ai_chat("用谁回答")
+        check("人格回复已写回", wait_until(lambda: bool(brp.replies), 5))
+        check("请求透传 persona", fakep.calls[0]["persona"] == "温柔姐姐",
+              str(fakep.calls[0]))
+        check("请求透传 channel_context",
+              "小天才手表" in fakep.calls[0]["channel_context"],
+              fakep.calls[0]["channel_context"][:100])
+        check("日志记录实际使用人格",
+              any("使用人格" in m and "温柔姐姐" in m for _, m in brp.logger.lines),
+              str(brp.logger.lines[-5:]))
+    finally:
+        brp._stop_ai_chat()
+
+    # 分段中途失败：只重试失败段，失败即停（不重发前面的段）
+    new_data_dir()
+    br5c = _Harness(_cfg(max_reply_chars=300, max_text_chars=100))
+    seen: list[str] = []
+    calls = {"n": 0}
+
+    def flaky(text):
+        calls["n"] += 1
+        seen.append(text)
+        # 第 2 段与它的那次重试都失败（第 1 段正常，第 3 段不应被尝试）
+        return calls["n"] not in (2, 3)
+
+    br5c._reply_into_xtc = flaky
+    orig_sleep = ai_chat_mod.time.sleep
+    ai_chat_mod.time.sleep = lambda _s: None
+    try:
+        ok = br5c._reply_ai_text("a" * 100 + "b" * 100 + "c" * 100)
+    finally:
+        ai_chat_mod.time.sleep = orig_sleep
+    check("第 2 段重试仍失败 -> 返回 False", ok is False)
+    check("失败段之后不再发送", calls["n"] == 3, str(calls["n"]))
+    check("只重试失败段（不重复第 1 段）",
+          len(seen) == 3 and seen[1] == seen[2] and seen[0] != seen[1],
+          str([len(x) for x in seen]))
 
     # history=false：完全不创建/读取文件
     data_dir = new_data_dir()
@@ -481,6 +601,9 @@ def test_worker() -> None:
     check("history_max_messages 有上限", br7._ai_history_max == 200,
           str(br7._ai_history_max))
     check("max_reply_chars 至少为 1", br7._ai_max_reply == 1, str(br7._ai_max_reply))
+    br8 = _Harness(_cfg(max_reply_chars=99999))
+    check("max_reply_chars 最多 8000", br8._ai_max_reply == 8000,
+          str(br8._ai_max_reply))
 
 
 # ------------------------------------------------------------------ 入口

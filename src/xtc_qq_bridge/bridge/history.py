@@ -258,8 +258,15 @@ class HistoryMixin:
                      "小天才历史消息：暂无本地消息记录"
                      "（消息库自桥接启用后自动积累真实对话）")
         else:
+            # 写回手表时先按单条上限做**按行**裁剪（保留可读性），再交给
+            # `_reply_into_xtc` 自动分条；QQ 侧回传仍用较大的 3800。
+            try:
+                into_chat_limit = int(getattr(self, "_xtc_max_text_chars", 900) or 900)
+            except (TypeError, ValueError):
+                into_chat_limit = 900
             reply = self._format_history_text(entries, count,
-                                              max_chars=900 if into_chat else 3800)
+                                              max_chars=(into_chat_limit if into_chat
+                                                         else 3800))
         self._log("info", f"[历史消息] 来源={source or '全部'} {len(entries)} 条，回传方式: "
                           f"{'写入小天才聊天' if into_chat else 'QQ'}")
         if into_chat:

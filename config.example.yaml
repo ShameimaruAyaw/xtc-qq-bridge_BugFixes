@@ -105,7 +105,10 @@ ai_chat:
   history: true                  # 记录对话上下文（默认开启；IM 模式按账号隔离 -> data/accounts/<账号>/ai_chat_history.json）
   history_max_messages: 20       # 每个会话最多保留多少条消息（user+assistant 各算一条）
   timeout: 60                    # 等待 AI 回复的超时（秒），夹取 5..120
-  max_reply_chars: 900           # 写回手表前的截断长度（聊天输入框过长的既有上限是 900）
+  max_reply_chars: 1800          # AI 回复的**总字数上限**（1..8000；超出截断并注明）。
+                                 # 写回手表时会再按 xiaotiancai.max_text_chars 自动分条，不会二次静默截断
+  persona: ""                    # AstrBot 里的人格**名称或 ID**；留空 = 使用 AstrBot 默认人格
+  channel_hint: ""               # 可选的补充渠道说明，追加到桥接自动生成的 QQ 渠道上下文之后
   session_id: "xtc-watch-ai"     # 传给 AstrBot 的会话标识（一般不用改）
 
 # ---------------------------------------------------------------------
@@ -152,6 +155,10 @@ target:
 xiaotiancai:
   package: "com.xtc.watch"
   main_activity: ".MainActivity"
+  max_text_chars: 900                            # 发往手表的单条文字上限（50..4000）。
+                                                 # 超出自动拆成多条发送（优先按换行断开），
+                                                 # 不再像旧版那样静默截断；命令结果、AI 回复、
+                                                 # QQ→手表转发都走这个上限。
   # cmd_prefix: "/"                              # 手表侧命令前缀（默认 /）：改为其它符号可避免与
                                                  # 正常聊天内容冲突，例如 "#"、"//"；留空则命令功能关闭
   # check_interval: 2                            # 轮询间隔（秒），由 performance.profile 决定

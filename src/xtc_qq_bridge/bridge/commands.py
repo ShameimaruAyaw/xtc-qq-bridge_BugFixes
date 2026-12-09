@@ -350,16 +350,26 @@ class CommandMixin:
     def _reply_into_xtc(self, text: str) -> bool:
         """把命令结果写进小天才聊天（家长侧消息，转发路径按"自己发的"忽略，不会回传 QQ）。
         实测聊天输入支持换行：多行文本（帮助列表/历史消息等）按原样作为一条消息发送，
-        与 QQ 帮助信息的排版一致；超长截断。"""
+        与 QQ 帮助信息的排版一致。
+
+        超长不再截断：按 `xiaotiancai.max_text_chars` 拆成多条，在**同一次**进入目标
+        聊天后依次发送。任何一段失败就停（已发出去的段不撤回，也不重发，避免重复），
+        返回 False 交给命令层重试。单段时日志与返回值语义与旧实现一致。
+        """
         msg = (text or "").strip()
         if not msg:
             return False
-        if len(msg) > 900:
-            msg = msg[:900] + "（过长截断）"
+        try:
+            limit = int(getattr(self, "_xtc_max_text_chars", 900) or 900)
+        except (TypeError, ValueError):
+            limit = 900
+        chunks = split_xtc_text(msg, limit)
         contact = (self.cfg.get("target") or {}).get("xtc_contact", "")
         if not contact:
             self._log("error", "回复小天才需要 config.yaml -> target.xtc_contact")
             return False
+        multi = len(chunks) > 1
+        sent = 0
         with self._op_lock:
             # **无条件**调用 open_chat（它自带标题校验）。`is_in_chat()` 只说明
             # "停在某个人的聊天窗口"，App 停在「奶奶」聊天里时旧实现会认为已经就位，
@@ -370,17 +380,30 @@ class CommandMixin:
                 self._log("error", "命令结果写入失败：无法进入小天才聊天窗口"
                                    f"（目标={contact!r}）")
                 return False
-            self.echo.mark(msg)  # 本桥发出的消息，防止（理论上）被读回
-            try:
-                ok = self.xtc.send_message(msg)
-            except Exception as e:  # noqa: BLE001
-                self._log("warning", f"命令结果写入异常: {e}")
-                ok = False
-        if ok:
-            self._log("info", f"[xtc命令回复] {msg[:150]!r}...")
+            for idx, chunk in enumerate(chunks, 1):
+                self.echo.mark(chunk)  # 本桥发出的消息，防止（理论上）被读回
+                try:
+                    ok = self.xtc.send_message(chunk)
+                except Exception as e:  # noqa: BLE001
+                    self._log("warning",
+                              (f"命令结果写入异常（第 {idx}/{len(chunks)} 段）: {e}"
+                               if multi else f"命令结果写入异常: {e}"))
+                    ok = False
+                if not ok:
+                    if multi:
+                        self._log("error", f"[xtc命令回复] 第 {idx}/{len(chunks)} 段发送失败"
+                                           f"（已成功发送 {sent} 段；"
+                                           "请检查小天才聊天窗口状态）")
+                    else:
+                        self._log("error", "[xtc命令回复] 发送失败"
+                                           "（请检查小天才聊天窗口状态）")
+                    return False
+                sent += 1
+        if multi:
+            self._log("info", f"[xtc命令回复] 已分 {sent} 段发送: {msg[:150]!r}...")
         else:
-            self._log("error", "[xtc命令回复] 发送失败（请检查小天才聊天窗口状态）")
-        return ok
+            self._log("info", f"[xtc命令回复] {msg[:150]!r}...")
+        return True
 
     def _qq_scope(self) -> tuple[list[str], list[str]]:
         """白名单范围：webhook.allow_from（私聊）+ allow_groups（群聊）。
