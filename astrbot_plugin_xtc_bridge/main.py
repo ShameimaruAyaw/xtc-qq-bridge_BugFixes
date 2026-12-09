@@ -85,6 +85,12 @@ _AI_TIMEOUT_MIN = 5
 _AI_TIMEOUT_MAX = 120
 _AI_TIMEOUT_MARGIN = 5
 _AI_NOT_READY_ERROR = "插件尚未初始化或已停止"
+# 单条问题长度上限（字符）。手表端输入很短，超长输入只会浪费 token、甚至把
+# provider 的上下文撑爆；在 HTTP 线程里先拦下，返回业务失败而不是 500。
+_AI_MAX_MESSAGE_CHARS = 4000
+# "找不到人格"时最多列几个可用名称，避免错误信息在手表上刷屏。
+_AI_PERSONA_LIST_LIMIT = 12
+_AI_PERSONA_NOT_FOUND_PREFIX = "AstrBot 中找不到人格"
 
 
 def _as_int(value, default: int) -> int:
@@ -127,6 +133,97 @@ def _clamp_ai_timeout(value) -> float:
         seconds = 60.0
     clamped = max(float(_AI_TIMEOUT_MIN), min(float(_AI_TIMEOUT_MAX), seconds))
     return int(clamped) if clamped.is_integer() else clamped
+
+
+def _ai_text(value) -> str:
+    """把请求/配置里的值安全转成 str（None/非字符串都不抛异常）。
+
+    HTTP 请求体是外部可控的 JSON：`persona` 传数字或对象时若直接 `str()` 之外
+    再调 `.strip()` 就会 AttributeError，异常跑在 HTTP 线程里会变成连接重置。
+    """
+    if value is None:
+        return ""
+    return value if isinstance(value, str) else str(value)
+
+
+def _ai_message_length_error(message: str) -> str:
+    """message 超长时返回给桥接的业务错误文本；未超长返回空串。
+
+    在 HTTP 层和业务层各拦一次：HTTP 层保证调用方拿到 200 + 明确原因，
+    业务层保证直接调 `ai_chat_request` / `_do_ai_chat` 的路径也不会漏。
+    """
+    if not isinstance(message, str):
+        return ""
+    if len(message) <= _AI_MAX_MESSAGE_CHARS:
+        return ""
+    return (f"问题太长（{len(message)} 字，上限 {_AI_MAX_MESSAGE_CHARS} 字），"
+            "请精简后再发")
+
+
+async def _ai_maybe_await(value):
+    """兼容同步/异步两种宿主实现（人格查询在 4.29 是同步，未来可能改成协程）。"""
+    return await value if inspect.isawaitable(value) else value
+
+
+def _ai_persona_name(persona) -> str:
+    """从 v3 人格（TypedDict 或对象）里取 name；缺失时返回空串。"""
+    if isinstance(persona, dict):
+        name = persona.get("name")
+    else:
+        name = getattr(persona, "name", "")
+    return _ai_text(name).strip()
+
+
+def _ai_persona_prompt(persona) -> str:
+    """取人格的系统提示词；空/缺失时返回空串。"""
+    if isinstance(persona, dict):
+        prompt = persona.get("prompt")
+    else:
+        prompt = getattr(persona, "prompt", "")
+    return _ai_text(prompt).strip()
+
+
+def _ai_begin_dialogs(persona) -> list[dict]:
+    """取人格的 v3 开场对话，只保留 `role` / `content`。
+
+    `_begin_dialogs_processed` 里的 `_no_save` 是 AstrBot 内部标记，不能透传给
+    provider 的 contexts —— 部分版本对字段校验很严，多一个键就会整轮调用失败。
+    """
+    if isinstance(persona, dict):
+        raw = persona.get("_begin_dialogs_processed")
+    else:
+        raw = getattr(persona, "_begin_dialogs_processed", None)
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        if not role or content is None:
+            continue
+        out.append({
+            "role": _ai_text(role),
+            "content": content if isinstance(content, str) else _ai_text(content),
+        })
+    return out
+
+
+def _ai_persona_names(persona_manager) -> list[str]:
+    """可用人格名列表（去重、保持原顺序），用于"找不到人格"时的提示。"""
+    raw = getattr(persona_manager, "personas_v3", None)
+    if not isinstance(raw, (list, tuple)):
+        return []
+    seen = set()
+    names = []
+    for item in raw:
+        # personas_v3 正常是 v3 dict 列表；兼容被替换成纯字符串列表的宿主实现。
+        name = item.strip() if isinstance(item, str) else _ai_persona_name(item)
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
 
 
 def _token_ok(got: str, expected: str) -> bool:
@@ -1106,13 +1203,94 @@ class Main(star.Star):
             return {"ok": False, "error": f"发送异常: {e}"}
 
     # ------------------------------------------------------------------ AI 对话（/api/ai_chat）
+    def _ai_config_text(self, key: str) -> str:
+        """读字符串型插件配置：兼容非 dict 配置对象，并统一去掉首尾空白。"""
+        try:
+            raw = self.config.get(key, "") or ""
+        except AttributeError:  # 自定义配置对象（非 dict）时按未配置处理
+            return ""
+        return _ai_text(raw).strip()
+
+    async def _ai_persona_by_name(self, pm, wanted: str):
+        """按名称查 v3 人格；查不到/宿主实现不同都返回 None（不抛给调用方）。"""
+        getter = getattr(pm, "get_persona_v3_by_id", None)
+        if not callable(getter):
+            return None
+        try:
+            persona = await _ai_maybe_await(getter(wanted))
+        except Exception:  # noqa: BLE001 查不到时 AstrBot 可能抛错，按未命中处理
+            return None
+        # 空 dict/空对象视为未命中：否则会"成功"使用一个没有提示词、没有名字的人格。
+        return persona if persona else None
+
+    async def _ai_persona_by_db_id(self, pm, wanted: str):
+        """按数据库 ID 查人格，再转成 v3 形态；不存在返回 None。"""
+        getter = getattr(pm, "get_persona", None)
+        if not callable(getter):
+            return None
+        try:
+            obj = await _ai_maybe_await(getter(wanted))
+        except Exception:  # noqa: BLE001 4.29 的实现不存在时抛 ValueError
+            return None
+        if obj is None:
+            return None
+        persona_id = _ai_text(getattr(obj, "persona_id", "")).strip()
+        if persona_id:
+            # 数据库对象转 v3 最可靠的方式仍是回查 v3 列表（拿得到就用它）。
+            v3 = await self._ai_persona_by_name(pm, persona_id)
+            if isinstance(v3, dict) and v3:
+                return v3
+        # 回查失败时按 Persona 字段手工拼一个 v3 形态：至少保证 prompt 可用。
+        raw_begin = getattr(obj, "begin_dialogs", None)
+        begin = list(raw_begin) if isinstance(raw_begin, (list, tuple)) else []
+        return {
+            "name": persona_id or wanted,
+            "prompt": _ai_text(getattr(obj, "system_prompt", "")),
+            "begin_dialogs": begin,
+            "_begin_dialogs_processed": [],
+        }
+
+    async def _resolve_ai_persona(self, wanted: str):
+        """解析本轮要使用的人格，返回 `(persona_v3 | None, 错误文本)`。
+
+        兼容策略：
+        1. 宿主没有 `persona_manager`（老 AstrBot / 测试假宿主）→ 当无人格，不报错；
+        2. `wanted` 为空 → 取 AstrBot 当前默认人格，取不到也当无人格；
+        3. `wanted` 非空 → 先按名称、再按数据库 ID 查；都查不到时**报错而不是
+           静默回退默认人格** —— 用户在配置/请求里写错名字必须能立刻发现。
+        """
+        pm = getattr(self.context, "persona_manager", None)
+        if pm is None:
+            return None, ""
+        wanted = (wanted or "").strip()
+        if not wanted:
+            getter = getattr(pm, "get_default_persona_v3", None)
+            if not callable(getter):
+                return None, ""
+            try:
+                return await _ai_maybe_await(getter(None)), ""
+            except Exception:  # noqa: BLE001 默认人格取不到时按无人格
+                return None, ""
+        persona = await self._ai_persona_by_name(pm, wanted)
+        if persona is None:
+            persona = await self._ai_persona_by_db_id(pm, wanted)
+        if persona is None:
+            names = _ai_persona_names(pm)[:_AI_PERSONA_LIST_LIMIT]
+            hint = f"；可用：{'、'.join(names)}" if names else ""
+            return None, f"{_AI_PERSONA_NOT_FOUND_PREFIX}「{wanted}」{hint}"
+        return persona, ""
+
     def ai_chat_request(self, message: str, session_id: str = _AI_DEFAULT_SESSION,
-                        contexts: list | None = None, timeout=60) -> dict:
+                        contexts: list | None = None, timeout=60,
+                        persona: str = "", channel_context: str = "") -> dict:
         """HTTP 线程调用：用 AstrBot 当前对话模型生成回复，并同步等结果。
 
         为什么不在 HTTP 线程里直接跑：provider 是异步的且活在 AstrBot 主事件
         循环里。这里复用 `_submit_http_task` 投递，插件 terminate() 才能把仍在
         等待的对话 future 一并取消 —— 否则重载后会留下访问已关闭循环的野协程。
+
+        `persona` 为空时回落到插件配置 `ai_persona`，再为空则用 AstrBot 默认人格；
+        `channel_context` 由桥接生成（当前渠道说明），会拼进系统提示。
         """
         started = time.monotonic()
         question = message if isinstance(message, str) else str(message)
@@ -1120,12 +1298,20 @@ class Main(star.Star):
         if not isinstance(contexts, list):
             contexts = []
         timeout = _clamp_ai_timeout(timeout)
+        persona = _ai_text(persona).strip()
+        channel_context = _ai_text(channel_context).strip()
+        too_long = _ai_message_length_error(question)
+        if too_long:
+            self._lg().warning("[xtc_qq_bridge] AI 对话失败：%s", too_long)
+            return {"ok": False, "error": too_long}
+        wanted = persona or self._ai_config_text("ai_persona")
         self._lg().info(
-            "[xtc_qq_bridge] 收到 AI 对话请求（session=%s，问题：%s）",
-            session_id, question.strip()[:80])
+            "[xtc_qq_bridge] 收到 AI 对话请求（session=%s，persona=%s，问题：%s）",
+            session_id, wanted or "默认", question.strip()[:80])
 
         future = self._submit_http_task(
-            self._do_ai_chat(question, session_id, contexts))
+            self._do_ai_chat(question, session_id, contexts,
+                             persona=persona, channel_context=channel_context))
         try:
             # + 余量：给协程调度/取回结果留时间，避免卡在边界上的回复被判超时。
             result = future.result(timeout=timeout + _AI_TIMEOUT_MARGIN)
@@ -1155,28 +1341,38 @@ class Main(star.Star):
             return {"ok": False, "error": error}
         if not result.get("ok"):
             reason = str(result.get("error") or "未知原因")
-            # _do_ai_chat 的兜底 except 已为异常记过 warning，这里不再重复刷屏。
-            if not reason.startswith("AI 调用异常："):
+            # _do_ai_chat 已为异常/人格缺失记过 warning，这里不再重复刷屏。
+            if not reason.startswith(("AI 调用异常：", _AI_PERSONA_NOT_FOUND_PREFIX)):
                 self._lg().warning("[xtc_qq_bridge] AI 对话失败：%s", reason[:240])
         else:
             self._lg().info(
-                "[xtc_qq_bridge] AI 对话成功（用时 %.2fs，回复 %d 字）",
+                "[xtc_qq_bridge] AI 对话成功（用时 %.2fs，回复 %d 字，persona=%s）",
                 time.monotonic() - started,
-                len(str(result.get("reply") or "")))
+                len(str(result.get("reply") or "")),
+                result.get("persona") or "无")
         return result
 
     async def _do_ai_chat(self, message: str, session_id: str = _AI_DEFAULT_SESSION,
-                          contexts: list | None = None) -> dict:
+                          contexts: list | None = None,
+                          persona: str = "", channel_context: str = "") -> dict:
         """在主事件循环里调 AstrBot 当前对话模型，返回契约结构。
 
         兼容策略（4.27.4 为基线，同时向前兼容）：
         1. 4.x 旧接口 `context.get_using_provider()` + `provider.text_chat(...)`；
         2. provider 不接受 `system_prompt` 时（TypeError）去掉该参数重试一次；
         3. provider 路径失败时退到 `context.llm_generate(...)`；不同版本对
-           `chat_provider_id` 的要求不同，先不带、TypeError 再补 None 试一次。
+           `chat_provider_id` 的要求不同，先不带、TypeError 再补 None 试一次；
+        4. 人格解析走 PersonaManager，宿主没有该 API 时安静跳过（无人格）。
+
+        系统提示组合顺序：人格 prompt → 插件 `ai_system_prompt` → `channel_context`。
+        人格的 `_begin_dialogs_processed` 去掉内部键后前插到 contexts 最前面，
+        与 AstrBot 原版应用人格的方式保持一致。
         """
         if not isinstance(contexts, list):
             contexts = []
+        too_long = _ai_message_length_error(message)
+        if too_long:
+            return {"ok": False, "error": too_long}
         try:
             provider = None
             getter = getattr(self.context, "get_using_provider", None)
@@ -1188,14 +1384,28 @@ class Main(star.Star):
             if provider is None:
                 return {"ok": False,
                         "error": "AstrBot 未配置可用的对话模型，请先在 WebUI 配置 Provider"}
-            system_prompt = ""
-            try:
-                raw_prompt = self.config.get("ai_system_prompt", "") or ""
-            except AttributeError:  # 兼容非 dict 的自定义配置对象
-                raw_prompt = ""
-            if not isinstance(raw_prompt, str):
-                raw_prompt = str(raw_prompt)
-            system_prompt = raw_prompt.strip()
+            wanted = _ai_text(persona).strip() or self._ai_config_text("ai_persona")
+            persona_v3, persona_error = await self._resolve_ai_persona(wanted)
+            if persona_error:
+                self._lg().warning("[xtc_qq_bridge] AI 对话失败：%s", persona_error)
+                return {"ok": False, "error": persona_error}
+            persona_name = _ai_persona_name(persona_v3)
+            # 按固定顺序拼系统提示；任何一段为空就跳过，全空则不传该参数。
+            prompt_parts = []
+            persona_prompt = _ai_persona_prompt(persona_v3)
+            if persona_prompt:
+                prompt_parts.append(persona_prompt)
+            configured_prompt = self._ai_config_text("ai_system_prompt")
+            if configured_prompt:
+                prompt_parts.append(configured_prompt)
+            channel_text = _ai_text(channel_context).strip()
+            if channel_text:
+                prompt_parts.append(channel_text)
+            system_prompt = "\n\n".join(prompt_parts)
+            begin_dialogs = _ai_begin_dialogs(persona_v3)
+            if begin_dialogs:
+                # 复制一份再前插，避免修改调用方传入的 list（HTTP 层可能复用）。
+                contexts = begin_dialogs + list(contexts)
             try:
                 kwargs = {"prompt": message, "session_id": session_id,
                           "contexts": contexts}
@@ -1228,7 +1438,11 @@ class Main(star.Star):
                 text = "" if resp is None else str(resp).strip()
             if not text:
                 return {"ok": False, "error": "模型没有返回内容"}
-            return {"ok": True, "reply": text}
+            result = {"ok": True, "reply": text}
+            # 无人格时省略 persona 字段，保持旧响应结构不变（老桥接不受影响）。
+            if persona_name:
+                result["persona"] = persona_name
+            return result
         except asyncio.CancelledError:
             # 插件停止/HTTP 超时会取消本协程：必须原样抛出，不能转成业务错误，
             # 否则 terminate() 的 gather 等不到真正的取消，超时语义也会被吞掉。
@@ -1249,7 +1463,11 @@ class _HttpHandler(BaseHTTPRequestHandler):
     POST /api/qq_online           -> xtc 侧「在线人数」：最近N分钟白名单会话发言人数
     POST /api/qq_remind           -> xtc 侧「提醒」：在群内 @ 某 QQ 用户
     POST /api/ai_chat             -> 用 AstrBot 当前对话模型生成回复
-                                     {message, session_id[, contexts], timeout}
+                                     {message, session_id[, contexts], timeout,
+                                      persona[, channel_context]}
+                                     persona 为空用 AstrBot 默认人格；
+                                     channel_context 由桥接生成并拼进系统提示；
+                                     message 上限 4000 字（超长返回 200 业务失败）
     """
 
     plugin: Main | None = None
@@ -1354,13 +1572,23 @@ class _HttpHandler(BaseHTTPRequestHandler):
             if not isinstance(message, str) or not message.strip():
                 self._json({"ok": False, "error": "missing message"}, 400)
                 return
+            # 超长问题按**业务失败**返回 200：桥接侧据此直接展示明确提示，
+            # 不把它当成 500/连接异常去重试；也避免把注定失败的长请求投递进主循环。
+            too_long = _ai_message_length_error(message)
+            if too_long:
+                self._json({"ok": False, "error": too_long}, 200)
+                return
             session_id = str(body.get("session_id") or _AI_DEFAULT_SESSION)
             contexts = body.get("contexts")
             if not isinstance(contexts, list):
                 contexts = []
+            # persona/channel_context 都是可选字段：老桥接不带它们时行为不变。
+            persona = _ai_text(body.get("persona")).strip()
+            channel_context = _ai_text(body.get("channel_context")).strip()
             try:
                 result = self.plugin.ai_chat_request(
-                    message, session_id, contexts, body.get("timeout", 60))
+                    message, session_id, contexts, body.get("timeout", 60),
+                    persona=persona, channel_context=channel_context)
             except Exception as e:  # noqa: BLE001 HTTP 线程抛错会变成连接重置
                 result = {"ok": False,
                           "error": f"AI 调用异常：{type(e).__name__}: {e}"[:300]}

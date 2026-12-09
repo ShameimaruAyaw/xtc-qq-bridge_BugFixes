@@ -44,13 +44,25 @@
 ## AI 对话端点（xtc 侧 AI）
 
 - `POST /api/ai_chat`：用 AstrBot **当前配置的对话模型**生成回复（与 QQ 侧 AI 同一个 Provider）。
-  - 请求：`{"message": "用户问题", "session_id": "xtc-watch-ai", "contexts": [{"role": "user", "content": "..."}], "timeout": 60}`
-    （`contexts` 可省略或为空；`session_id` 默认 `xtc-watch-ai`；`timeout` 默认 60，夹取 5~120 秒）
-  - 成功：`{"ok": true, "reply": "AI 回复文本"}`
-  - 业务失败（未配置模型/调用异常/超时）：HTTP 200 `{"ok": false, "error": "简短原因"}`
+  - 请求：`{"message": "用户问题", "session_id": "xtc-watch-ai", "contexts": [{"role": "user", "content": "..."}], "timeout": 60, "persona": "人格名称或ID", "channel_context": "渠道说明文本"}`
+    （`contexts` / `persona` / `channel_context` 均可省略；`session_id` 默认 `xtc-watch-ai`；
+    `timeout` 默认 60，夹取 5~120 秒；`message` 上限 **4000 字**）
+  - 成功：`{"ok": true, "reply": "AI 回复文本", "persona": "实际使用的人格名"}`
+    （无人格时 `persona` 省略）
+  - 业务失败（未配置模型/找不到人格/问题超长/调用异常/超时）：HTTP 200
+    `{"ok": false, "error": "简短原因"}`；问题超过 4000 字返回
+    `问题太长（N 字，上限 4000 字），请精简后再发`
   - 鉴权失败 401；JSON 非法或缺少 `message` 400；插件未就绪或事件循环不可用 503。
+- 人格选择：请求里的 `persona` 优先，其次插件配置 `ai_persona`，都为空时用 AstrBot
+  当前默认人格。填名称或数据库 ID 均可；**写错名字会直接报错并列出可用人格**，
+  不会静默回退默认，方便发现配置错误。
+- 系统提示按顺序拼接：人格 prompt → 插件配置 `ai_system_prompt` → `channel_context`，
+  段间用空行分隔；人格自带的开场对话会前插到 `contexts` 之前（与 AstrBot 原版一致）。
+- `channel_context` 由 Python 桥接生成，插件只负责拼进系统提示；内容说明当前对话来自
+  小天才手表、已知的 QQ 群/私聊，以及 QQ 专属能力指引。插件不会自行编造群号。
+- 配置项 `ai_system_prompt`（默认空）：作为附加系统提示词追加在人格提示词之后；
+  配置项 `ai_persona`（默认空）：AstrBot 人格名称或 ID，留空使用默认人格。
 - 鉴权与其它端点一致：`X-Bridge-Token` 请求头优先，`access_token` 查询参数兜底；未配置 `token` 时不校验。
-- 配置项 `ai_system_prompt`（默认空）：非空时作为 `system_prompt` 传给对话模型，留空则不传。
 
 ## 工作原理
 

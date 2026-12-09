@@ -47,6 +47,11 @@
   "ai_system_prompt": {
     "type": "string",
     "default": "",
-    "description": "AI 对话端点（/api/ai_chat）的系统提示词；留空则不传（使用模型自身默认行为）"
+    "description": "AI 对话端点（/api/ai_chat）的附加系统提示词；留空则不追加（人格提示词仍会使用）"
+  },
+  "ai_persona": {
+    "type": "string",
+    "default": "",
+    "description": "AI 对话使用的 AstrBot 人格（填人格名称或 ID）；留空使用 AstrBot 当前默认人格"
   }
 }
