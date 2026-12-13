@@ -141,6 +141,9 @@ class ServerXiaotiancai:
         # 连接健康度：每次**成功**拉取（哪怕是空闲空包）都刷新；长时间没成功就重建会话。
         # 旧实现没有这组状态，连接悄悄坏掉后 fetch 返回空、桥接看起来"活着"却再也收不到消息。
         self._last_sync_ok = time.time()
+        # 最近一次收到新消息的时间（0 = 本次启动后还没收到）；
+        # 健康日志带上它能区分「连接正常但确实没消息」与「静默失聪」。
+        self._last_msg_recv_ts = 0.0
         self._sync_fail = 0
         self._health_log_ts = 0.0
         self._health_timeout = max(180.0, self._fetch_interval * 90.0)
@@ -305,8 +308,14 @@ class ServerXiaotiancai:
                 # 低频健康日志：有它才能从日志判断"桥接是活着还是聋了"。
                 if now - self._health_log_ts >= 1800:
                     self._health_log_ts = now
+                    last_msg_ts = getattr(self, "_last_msg_recv_ts", 0.0)
+                    if last_msg_ts:
+                        msg_age = f"最近收到消息 {int((now - last_msg_ts) // 60)} 分钟前"
+                    else:
+                        msg_age = "本次启动后尚未收到消息"
                     self.log("info", "[IM] 连接健康检查通过"
-                                     f"（最近一次同步 {now - self._last_sync_ok:.0f} 秒前）")
+                                     f"（最近一次同步 {now - self._last_sync_ok:.0f} 秒前，"
+                                     f"{msg_age}）")
                 return True
             reason = "连接已失效" if not alive else \
                      f"已 {now - self._last_sync_ok:.0f} 秒没有成功同步"
@@ -470,6 +479,8 @@ class ServerXiaotiancai:
                     self._sync_key = key
                     self._save_sync_key(key)
                 # 新消息追加到待处理队列（fetch_messages 只返回增量的文字消息）
+                if msgs:
+                    self._last_msg_recv_ts = time.time()
                 for m in msgs:
                     if m not in self._pending:
                         self._pending.append(m)
@@ -489,11 +500,9 @@ class ServerXiaotiancai:
         self._current_kind = kind
         self._media_kind = kind
         self._media_url = str(m.get("mediaUrl") or "")
-        if kind in ("sticker", "image"):
-            # 媒体消息的正文只是给桥接做身份/说明用的占位，图片本身走 latest_sticker()
-            text = str(m.get("mediaLabel") or ("表情" if kind == "sticker" else "图片"))
-        else:
-            text = self._extract_text(m.get("content", ""))
+        # 文字从消息体提取；图片/表情/语音用占位说明（媒体本体另走 latest_sticker）。
+        # 未识别的二进制内容会被兜底成「不支持的消息」，绝不把 protobuf 裸包发给 QQ。
+        text = self._display_text(kind, m.get("content", ""), m.get("mediaLabel", ""))
         label = self._label_of(m.get("timestamp", 0))
         contact = self._target_contact or self._current_contact
         return (contact, text, label, "", [])
@@ -538,6 +547,39 @@ class ServerXiaotiancai:
     _MEDIA_KEYS = ("appPath", "wholeUrl", "watchPath", "url", "imgUrl", "picUrl",
                    "imageUrl", "stickerUrl")
 
+    # 语音消息在 IM 协议里是「JSON 头 + protobuf 裸字节」的混合体（带 .opus 地址），
+    # 不能按文本转发；这些特征用于把它识别成语音占位。
+    _VOICE_HINTS = (".opus", ".amr", ".m4a", ".mp3", "voiceType", "voiceUrl",
+                    "audioUrl", "voiceMsg")
+    _UNSUPPORTED_TEXT = "[不支持的消息]"
+
+    @staticmethod
+    def _looks_binary(raw: str) -> bool:
+        """内容里是否含控制字符（用来识别未解析的富媒体裸包）。
+
+        正常聊天文本只会出现换行/制表符；语音等消息体是 protobuf 字节，
+        直接转发会在 QQ 里变成一串乱码（用户实测）。
+        """
+        for ch in raw:
+            code = ord(ch)
+            if code in (9, 10, 13):
+                continue
+            if code < 0x20 or code == 0x7F:
+                return True
+        return False
+
+    @classmethod
+    def _looks_voice(cls, raw: str) -> bool:
+        return any(hint in raw for hint in cls._VOICE_HINTS)
+
+    @classmethod
+    def _display_text(cls, kind: str, content: str, media_label: str = "") -> str:
+        """把消息体转成给转发链路看的正文，保证不会把协议字节漏给 QQ。"""
+        if kind in ("sticker", "image", "voice"):
+            default = {"sticker": "表情", "image": "图片", "voice": "语音"}[kind]
+            return str(media_label or default)
+        return cls._extract_text(content)
+
     @classmethod
     def _classify(cls, raw: str) -> tuple[str, str, str]:
         """解析消息体，返回 `(kind, mediaUrl, label)`。
@@ -557,6 +599,10 @@ class ServerXiaotiancai:
         try:
             obj = json.loads(raw)
         except Exception:
+            if cls._looks_voice(raw):
+                return "voice", "", "语音"
+            if cls._looks_binary(raw):
+                return "unsupported", "", cls._UNSUPPORTED_TEXT
             return "text", "", ""
         if not isinstance(obj, dict):
             return "text", "", ""
@@ -599,6 +645,10 @@ class ServerXiaotiancai:
                     label = str(body.get("code") or body.get("desc") or "") or "表情"
                     return kind, url, label
 
+        if cls._looks_voice(raw):
+            return "voice", "", "语音"
+        if cls._looks_binary(raw):
+            return "unsupported", "", cls._UNSUPPORTED_TEXT
         return "text", "", ""
 
     @staticmethod
@@ -676,10 +726,16 @@ class ServerXiaotiancai:
 
     @staticmethod
     def _extract_text(raw: str) -> str:
-        """消息体是 JSON，取其中的 text/content 字段。"""
+        """消息体是 JSON，取其中的 text/content 字段。
+
+        解析失败且内容含控制字符时返回占位说明：未知富媒体的裸包（如语音）
+        绝不能原样进入转发链路，否则 QQ 侧会收到一串乱码。
+        """
         try:
             obj = json.loads(raw)
         except Exception:
+            if ServerXiaotiancai._looks_binary(raw):
+                return ServerXiaotiancai._UNSUPPORTED_TEXT
             return raw
         if isinstance(obj, dict):
             return str(obj.get("text") or obj.get("content") or raw)
