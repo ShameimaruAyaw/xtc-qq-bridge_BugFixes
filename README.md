@@ -73,7 +73,7 @@
 以 `1.0.0` 为例：
 
 ```text
-dev ──┬─────────────────────────────► 继续开发 1.1.0
+dev ──┬─────────────────────────────► 继续开发下一版本
       │
       └─ rc/1.0.0 ──► 1.0.0-rc.1 ──► 1.0.0-rc.2 … ──► 合并进 main ──► 1.0.0 正式版
               ▲
@@ -1631,7 +1631,7 @@ xtc-qq-bridge.exe                    # 启动桥接（Ctrl+C 退出）
 **(a) GitHub Actions（推荐，本项目已配好）**：推一个 tag 会为 6 个平台矩阵编译并把产物传到 Actions 附件：
 
 ```bash
-git tag v1.1.0 && git push origin v1.1.0      # 触发 .github/workflows/build-release.yml
+git tag v1.2.0 && git push origin v1.2.0      # 触发 .github/workflows/build-release.yml
 ```
 
 工作流做的事：跑离线测试 -> 矩阵编译（Windows/Linux/macOS × x86_64/arm64）-> 每个产物跑
