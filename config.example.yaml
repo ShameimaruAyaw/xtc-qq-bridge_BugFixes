@@ -141,6 +141,16 @@ xiaotiancai:
                                                  # 超出自动拆成多条发送（优先按换行断开），
                                                  # 不再像旧版那样静默截断；命令结果与
                                                  # QQ→手表转发都受这个上限约束。
+  # IM 直连模式（不依赖 ADB；启用时取消注释并将 mode 设为 "im"）：
+  # mode: "adb"                                  # adb（默认）| im
+  # im:
+  #   credentials: "~/.config/xtc-bridge/imoo-credentials.json"
+  #   contacts: {}                               # 联系人名 -> 对方 imAccountId
+  #   upload_mode: "auto"                        # 发图上传策略：auto | imoo | passthrough_url | webhook
+  #   upload_space_type: "im"                    # POST /token/uploadNew/{spaceType} 的 spaceType
+  #   max_send_image_bytes: 5242880              # 单张发送图片体积上限（默认 5 MB）
+  #   upload_webhook_url: ""                     # upload_mode=webhook 时的自定义图床上传地址
+  #   upload_webhook_token: ""                   # 自定义图床 Bearer Token（可选）
   # cmd_prefix: "/"                              # 手表侧命令前缀（默认 /）：改为其它符号可避免与
                                                  # 正常聊天内容冲突，例如 "#"、"//"；留空则命令功能关闭
   # check_interval: 2                            # 轮询间隔（秒），由 performance.profile 决定

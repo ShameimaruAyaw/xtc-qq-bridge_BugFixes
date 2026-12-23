@@ -59,7 +59,7 @@ def _about_text() -> str:
 
 
 _USAGE = ("用法：\n"
-          "/小天才 发送 <文本>    把消息发到小天才手表\n"
+          "/小天才 发送 <文本>    把消息（可附带图片，IM 模式支持）发到小天才手表\n"
           "/小天才 登录          手动登录小天才\n"
           "/小天才 自动登录      开启/关闭十分钟自动登录检测\n"
           "/小天才 初始化        检测并恢复界面状态（登录/聊天/输入框）\n"
@@ -215,10 +215,11 @@ class Main(star.Star):
             sub, _, rest = raw.partition(" ")
             rest = rest.strip()
             if sub in ("发送", "send"):
-                if not rest:
-                    event.set_result(event.plain_result("用法：/小天才 发送 <文本>"))
+                images = await self._extract_event_images(event)
+                if not rest and not images:
+                    event.set_result(event.plain_result("用法：/小天才 发送 <文本>（可附带图片）"))
                     return
-                await self._send_flow(event, rest)
+                await self._send_flow(event, rest, images=images)
             elif sub in ("登录", "login"):
                 await self._login_flow(event)
             elif sub == "自动登录":
@@ -258,20 +259,89 @@ class Main(star.Star):
             if not self._is_sender_allowed(event):
                 return
             text = (event.message_str or "").strip()
-            if not text or text.startswith("/"):
+            images = await self._extract_event_images(event)
+            if not text and not images:
+                return
+            if text.startswith("/"):
                 return  # 跳过命令本身（命令走 on_xtc_command）
-            if self._is_astrbot_command(event, text):
+            if text and self._is_astrbot_command(event, text):
                 # AstrBot 唤醒阶段已把 "/help" 之类剥成 "help"（上面的 "/" 前缀因此
                 # 拦不住），这里按 AstrBot 的真实语义识别命令，别把命令当聊天转发。
                 return
-            if self._looks_like_cmd(text):
+            if text and self._looks_like_cmd(text):
                 return  # @机器人/无斜杠形式的命令文本（如"小天才 命令模式"）不转发
             sender_name = event.get_sender_name() or str(event.get_sender_id())
             now = datetime.now().strftime("%m-%d %H:%M")
-            message = f"[{now}] [{sender_name}] {text}"
-            await self._forward_to_python(self._base_payload(event, message=message))
+            message = f"[{now}] [{sender_name}] {text}" if text else ""
+            payload = self._base_payload(event, message=message)
+            if images:
+                payload["images"] = images
+            await self._forward_to_python(payload)
         except Exception as e:  # noqa: BLE001
             self._lg().exception(f"[xtc_qq_bridge] 全量转发异常: {e}")
+
+    async def _extract_event_images(self, event: AstrMessageEvent,
+                                    max_images: int = 5) -> list[dict]:
+        """从 AstrBot 消息链提取图片组件，返回 `[{url?, image_b64?, ext?}]`。
+
+        按鸭子类型兼容不同版本 AstrBot 的 Image 组件，不依赖私有模块。
+        """
+        import inspect
+
+        msg_obj = getattr(event, "message_obj", None)
+        chain = getattr(msg_obj, "message", None) if msg_obj is not None else None
+        if not isinstance(chain, (list, tuple)):
+            return []
+        out: list[dict] = []
+        for comp in chain:
+            if len(out) >= max_images:
+                break
+            is_img = (
+                type(comp).__name__ == "Image"
+                or str(getattr(comp, "type", "")).lower() == "image"
+                or (isinstance(comp, dict) and str(comp.get("type", "")).lower() == "image")
+            )
+            if not is_img:
+                continue
+            item: dict[str, str] = {}
+            if isinstance(comp, dict):
+                raw_data = comp.get("data") if isinstance(comp.get("data"), dict) else comp
+                u = str(raw_data.get("url") or raw_data.get("file") or "").strip()
+                b64 = str(raw_data.get("image_b64") or raw_data.get("base64") or "").strip()
+                if u.startswith("base64://"):
+                    b64 = u[len("base64://"):]
+                    u = ""
+                if u.startswith(("http://", "https://")):
+                    item["url"] = u
+                if b64:
+                    item["image_b64"] = b64
+            else:
+                u = str(getattr(comp, "url", "") or "").strip()
+                f = str(getattr(comp, "file", "") or "").strip()
+                if u.startswith(("http://", "https://")):
+                    item["url"] = u
+                elif f.startswith(("http://", "https://")):
+                    item["url"] = f
+                elif f.startswith("base64://"):
+                    item["image_b64"] = f[len("base64://"):]
+                # 无公网 URL 时尝试调用 convert_to_base64() 取字节
+                if not item.get("url") and not item.get("image_b64"):
+                    conv = getattr(comp, "convert_to_base64", None)
+                    if callable(conv):
+                        try:
+                            res = conv()
+                            if inspect.isawaitable(res):
+                                res = await res
+                            if isinstance(res, str) and res.strip():
+                                s = res.strip()
+                                if s.startswith("base64://"):
+                                    s = s[len("base64://"):]
+                                item["image_b64"] = s
+                        except Exception:  # noqa: BLE001 单张转换失败不影响其它图片/文本
+                            pass
+            if item:
+                out.append(item)
+        return out
 
     def _remember_platform(self, event: AstrMessageEvent) -> None:
         """记下这条事件来自哪个平台，**最近用过的排最前**（作为未配置 platform_id 时的兜底）。"""
@@ -428,12 +498,14 @@ class Main(star.Star):
             pass
 
     # ------------------------------------------------------------------ 各子命令实现
-    async def _send_flow(self, event: AstrMessageEvent, content: str) -> None:
-        """/小天才 发送 <文本>：发送并等待桥接结果，引用+@ 回复。"""
+    async def _send_flow(self, event: AstrMessageEvent, content: str,
+                         images: list[dict] | None = None) -> None:
+        """/小天才 发送 <文本>（可附带图片）：发送并等待桥接结果，引用+@ 回复。"""
         sender_name = event.get_sender_name() or str(event.get_sender_id())
         now = datetime.now().strftime("%m-%d %H:%M")
-        message = f"[{now}] [{sender_name}] {content}"
-        result = await self._post_and_wait(event, message=message, timeout=90)
+        message = f"[{now}] [{sender_name}] {content}" if content else ""
+        extra = {"images": images} if images else None
+        result = await self._post_and_wait(event, message=message, timeout=90, extra=extra)
         if result:
             event.set_result(event.plain_result(result))
         else:
