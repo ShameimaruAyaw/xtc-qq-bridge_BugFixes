@@ -27,10 +27,10 @@
 
 ## 二、输出示例
 
-### 预发布：`1.1.0-alpha.2`
+### 预发布：`2.0.0-alpha.2`
 
 ```markdown
-## 新增贡献者（自 1.1.0-alpha.1 以来）
+## 新增贡献者（自 2.0.0-alpha.1 以来）
 
 - @alice：首次贡献 #101
 - @bob：首次贡献 #105
@@ -45,7 +45,7 @@
 
 `@carol`、`@dave` 是 alpha.1 的贡献者，本轮没有新提交，但仍在累计名单里。
 
-### 正式版：`1.1.0`
+### 正式版：`2.0.0`
 
 ```markdown
 ## 全部贡献者（自 1.0.0 以来）
@@ -57,7 +57,7 @@
 - @erin
 ```
 
-范围是 `1.0.0..1.1.0`，覆盖整个版本周期（含期间的 alpha / beta / rc 阶段）。
+范围是 `1.0.0..2.0.0`，覆盖整个版本周期（含期间的 alpha / beta / rc 阶段）。
 不再出现「新增贡献者」段。
 
 ---
@@ -86,17 +86,17 @@ bot 账号（`dependabot`、`github-actions`、`renovate`、`codecov`、`*[bot]`
 ```bash
 # 自动推断范围，输出到标准输出
 GITHUB_TOKEN=xxx python scripts/release_contributors.py \
-    --repo owner/name --tag 1.1.0-alpha.2
+    --repo owner/name --tag 2.0.0-alpha.2
 
 # 追加到已有的手写说明后面
 GITHUB_TOKEN=xxx python scripts/release_contributors.py \
-    --repo owner/name --tag 1.1.0-alpha.2 \
-    --base-body .github/release-notes/1.1.0-alpha.2.md \
+    --repo owner/name --tag 2.0.0-alpha.2 \
+    --base-body .github/release-notes/2.0.0-alpha.2.md \
     --out release_body.md
 
 # 离线渲染（调试 / CI 无关的试验，不联网）
-python scripts/release_contributors.py --tag 1.1.0-alpha.2 --offline \
-    --previous-prerelease 1.1.0-alpha.1 --previous-stable 1.0.0 \
+python scripts/release_contributors.py --tag 2.0.0-alpha.2 --offline \
+    --previous-prerelease 2.0.0-alpha.1 --previous-stable 1.0.0 \
     --new-contributors alice,bob --all-contributors alice,bob,carol,dave
 ```
 
