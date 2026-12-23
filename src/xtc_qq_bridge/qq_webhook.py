@@ -221,20 +221,35 @@ def create_webhook_server(bridge, host: str = "127.0.0.1", port: int = 5000,
             action = str(data.get("action") or "")
             request_id = str(data.get("request_id") or "")
             raw_msg = str(data.get("message") or data.get("raw_message") or "").strip()
+            images = extract_images(data)
             preview = raw_msg[:120]
             kind = (f"动作={_ACTION_NAMES.get(action, action)}" if action
                     else ("OneBot上报" if data.get("post_type") == "message" else "消息"))
             _log(logger, "info",
                  f"[QQ回调] 收到 {kind} 来源={_where(user, group)}"
                  + (f" 内容={preview!r}" if preview else "")
+                 + (f" 图片={len(images)}张" if images else "")
                  + (f" request_id={request_id}" if request_id else ""))
 
             message = extract_message(data, bridge, logger)
-            if message:
-                # 白名单已在校验与 extract_message 里做过（拒绝时已写日志）
-                _log(logger, "info", f"[QQ回调] 放行 -> 转发到小天才（来源={_where(user, group)}）")
-                if not _spawn(bridge.forward_to_xiaotiancai,
-                              (message, user, group, request_id), "qq-to-xtc"):
+            allowed_for_media = False
+            if message is None and images and not action:
+                if data.get("post_type") == "message" or data.get("source") == "astrbot":
+                    allowed_for_media = bool(bridge.qq_sender_allowed(user, group))
+            if message or (images and allowed_for_media):
+                # 若 OneBot raw_message 含 [CQ:image,...] 且已提取出图片，剔除原始 CQ 码避免把代码发给手表
+                clean_msg = _strip_cq_images(message or "") if images else (message or "")
+                _log(logger, "info",
+                     f"[QQ回调] 放行 -> 转发到小天才（来源={_where(user, group)}"
+                     + (f"，含 {len(images)} 张图片" if images else "") + "）")
+                if images:
+                    def _run_fwd(t=clean_msg, u=user, g=group, r=request_id, imgs=images):
+                        bridge.forward_to_xiaotiancai(t, u, g, r, images=imgs)
+                    ok_spawn = _spawn(_run_fwd, (), "qq-to-xtc")
+                else:
+                    ok_spawn = _spawn(bridge.forward_to_xiaotiancai,
+                                      (clean_msg, user, group, request_id), "qq-to-xtc")
+                if not ok_spawn:
                     _log(logger, "warning",
                          "[QQ回调] 转发任务已满（同时最多 8 个），本次回 503 让上游重投")
                     self._send(503, b"busy")
@@ -296,10 +311,9 @@ def create_webhook_server(bridge, host: str = "127.0.0.1", port: int = 5000,
                 return
 
             if data.get("post_type") == "message" or data.get("source") == "astrbot":
-                # 走到这里只有两种情况：消息是空的（图片/回环/纯命令），
-                # 或者"有内容但没通过白名单"（extract_message 已打过白名单那行日志）。
-                # 旧代码把两种情况都写成"空消息或来源不在白名单"，把用户误导成白名单没配好。
-                if raw_msg:
+                # 走到这里只有两种情况：消息是空的（回环/纯命令），
+                # 或者"有内容/图片但没通过白名单"（extract_message 已打过白名单那行日志）。
+                if raw_msg or images:
                     _log(logger, "info",
                          f"[QQ回调] 未转发：来源={_where(user, group)} 不在白名单"
                          "（webhook.allow_from / allow_groups）")
@@ -314,6 +328,96 @@ def create_webhook_server(bridge, host: str = "127.0.0.1", port: int = 5000,
             self._send(200, b"IGNORED")
 
     return ThreadingHTTPServer((host, port), Handler)
+
+
+_MAX_IMAGES_PER_MSG = 5
+
+
+def _strip_cq_images(text: str) -> str:
+    """剔除 OneBot raw_message 里的 `[CQ:image,...]` 段，避免原始 CQ 码被当文本发出。"""
+    import re
+    if not text or "[CQ:image" not in text:
+        return text
+    cleaned = re.sub(r"\[CQ:image(?:,[^\]]*)?\]", "", text)
+    return cleaned.strip()
+
+
+def extract_images(data: dict, max_images: int = _MAX_IMAGES_PER_MSG) -> list[dict]:
+    """从插件上报或 OneBot v11 事件里提取图片列表，每项为 `{url, image_b64, ext}`。
+
+    做容错与数量上限（默认最多 5 张），畸形入参直接跳过，绝不抛异常击穿 HTTP 线程。
+    """
+    import html
+    import re
+
+    if not isinstance(data, dict):
+        return []
+    out: list[dict] = []
+    limit = max(1, min(int(max_images or _MAX_IMAGES_PER_MSG), 20))
+
+    def _add(url: str = "", image_b64: str = "", ext: str = "") -> None:
+        if len(out) >= limit:
+            return
+        u = str(url or "").strip()
+        b64 = str(image_b64 or "").strip()
+        if not u and not b64:
+            return
+        item: dict[str, str] = {}
+        if u:
+            item["url"] = u
+        if b64:
+            item["image_b64"] = b64
+        e = str(ext or "").strip().lstrip(".").lower()
+        if e:
+            item["ext"] = e
+        out.append(item)
+
+    # 1) AstrBot 插件上报格式：images: [{url?, image_b64?, ext?}] 或单个 image_b64/image_url
+    raw_imgs = data.get("images")
+    if isinstance(raw_imgs, list):
+        for entry in raw_imgs:
+            if len(out) >= limit:
+                break
+            if isinstance(entry, dict):
+                _add(entry.get("url") or entry.get("image_url") or "",
+                     entry.get("image_b64") or entry.get("base64") or "",
+                     entry.get("ext") or "")
+            elif isinstance(entry, str) and entry.strip():
+                s = entry.strip()
+                if s.startswith(("http://", "https://")):
+                    _add(url=s)
+                else:
+                    _add(image_b64=s)
+    if not out:
+        if data.get("image_b64") or data.get("image_url"):
+            _add(data.get("image_url") or "", data.get("image_b64") or "",
+                 data.get("image_ext") or "")
+
+    # 2) OneBot v11 数组消息段：message: [{"type": "image", "data": {"url": "..."}}]
+    if not out and isinstance(data.get("message"), list):
+        for seg in data["message"]:
+            if len(out) >= limit:
+                break
+            if isinstance(seg, dict) and seg.get("type") == "image":
+                sd = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+                u = str(sd.get("url") or sd.get("file") or "").strip()
+                if u.startswith("base64://"):
+                    _add(image_b64=u[len("base64://"):])
+                elif u.startswith(("http://", "https://")):
+                    _add(url=u)
+
+    # 3) OneBot v11 CQ 码：[CQ:image,file=...,url=https://...]
+    if not out:
+        raw_text = str(data.get("raw_message") or "")
+        if "[CQ:image" in raw_text:
+            for m in re.finditer(r"\[CQ:image,([^\]]+)\]", raw_text):
+                if len(out) >= limit:
+                    break
+                params = m.group(1)
+                um = re.search(r"(?:^|,)url=([^,\]]+)", params)
+                if um:
+                    _add(url=html.unescape(um.group(1).strip()))
+    return out
 
 
 def extract_message(data: dict, bridge, logger=None):

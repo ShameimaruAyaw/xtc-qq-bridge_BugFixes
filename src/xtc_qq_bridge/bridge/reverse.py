@@ -81,13 +81,17 @@ class ReverseMixin:
         return ok
 
     def forward_to_xiaotiancai(self, text: str, user_id: str = "",
-                               group_id: str = "", request_id: str = "") -> bool:
+                               group_id: str = "", request_id: str = "",
+                               images: list[dict] | None = None) -> bool:
         """QQ -> 小天才：入队（FIFO 保证多消息按顺序处理），由单工作线程串行执行。"""
-        if not text:
+        img_list = [x for x in (images or []) if isinstance(x, dict)] if isinstance(images, list) else []
+        if not text and not img_list:
             return False
         where = f"群 {group_id}" if group_id else (f"私聊 {user_id}" if user_id else "未知会话")
         # 收到就打印：便于在控制台确认 QQ 命令/消息真的到达了桥接（用户报告"无法看到"）
-        self._log("info", f"[收到QQ命令] 来源={where} 内容={text!r}"
+        self._log("info", f"[收到QQ命令] 来源={where}"
+                          + (f" 内容={text!r}" if text else "")
+                          + (f" 图片={len(img_list)}张" if img_list else "")
                           + (f" request_id={request_id}" if request_id else "")
                           + f"（队列中 {self._job_queue.qsize() + self._fast_queue.qsize()}"
                             " 条待处理）")
@@ -96,7 +100,10 @@ class ReverseMixin:
             self._send_pending_ts = time.monotonic()
         self._send_pending = True
         # 走**发送专用队列**：工作线程优先处理它，不排在转发/历史/回执后面（见 _next_job）
-        self._fast_queue.put(("send", text, user_id, group_id, request_id))
+        if img_list:
+            self._fast_queue.put(("send", text or "", user_id, group_id, request_id, img_list))
+        else:
+            self._fast_queue.put(("send", text, user_id, group_id, request_id))
         return True
 
     def _blind_send_allowed(self, contact: str) -> bool:
@@ -165,37 +172,82 @@ class ReverseMixin:
                 self._log("error", f"[{tag}] 未能进入小天才聊天窗口，未发送")
         return ok
 
-    def _do_send_job(self, text: str, user_id: str, group_id: str, request_id: str) -> None:
+    def _push_image_to_xtc(self, img: dict, tag: str = "QQ->小天才") -> tuple[bool, str, bytes, str]:
+        """向小天才发送单张图片，返回 `(成功, 失败原因, 图片字节, 扩展名)`。"""
+        contact = (self.cfg.get("target") or {}).get("xtc_contact", "")
+        if not contact:
+            return False, "反向转发需要 config.yaml -> target.xtc_contact", b"", ""
+        if not getattr(self.xtc, "supports_send_image", False):
+            return False, "当前为 ADB 模式，仅 IM 直连模式支持向手表发送图片", b"", ""
+
+        raw_bytes = b""
+        b64 = str(img.get("image_b64") or "").strip()
+        url = str(img.get("url") or "").strip()
+        ext = str(img.get("ext") or "").strip().lstrip(".").lower()
+        if b64:
+            import base64
+            try:
+                raw_bytes = base64.b64decode(b64)
+            except Exception as e:  # noqa: BLE001
+                return False, f"图片 base64 解码失败: {e}", b"", ""
+        if not raw_bytes and not url:
+            return False, "图片条目既无 base64 数据也无 URL", b"", ""
+
+        with self._op_lock:
+            in_chat = self.xtc.open_chat(contact)
+            if not in_chat:
+                return False, "未能打开小天才目标会话，未发送图片", raw_bytes, ext
+            res = self.xtc.send_image(raw_bytes, url=url, ext=ext)
+        if isinstance(res, tuple):
+            ok, why = bool(res[0]), str(res[1] or "")
+        else:
+            ok, why = bool(res), ""
+        return ok, why, raw_bytes, ext
+
+    def _do_send_job(self, text: str, user_id: str, group_id: str, request_id: str,
+                     images: list[dict] | None = None) -> None:
         """实际执行 QQ->小天才 发送 + 送达确认（工作线程内，按入队顺序）。"""
+        text = text or ""
+        img_list = [x for x in (images or []) if isinstance(x, dict)]
         # 媒体占位文本（"图片"/"表情X"）不能记：所有照片的文本都是"图片"，
         # 一旦记进回声表，后续每张照片都会被当成"自己发的"而跳过。
-        if not self._is_media_placeholder(text):
+        if text and not self._is_media_placeholder(text):
             self.echo.mark(text)
         contact = (self.cfg.get("target") or {}).get("xtc_contact", "")
         if not contact:
             self._log("error", "反向转发需要 config.yaml -> target.xtc_contact")
             return
-        self._log("info", f"[QQ->小天才] 开始发送: {text[:80]!r}")
+        self._log("info", f"[QQ->小天才] 开始发送"
+                          + (f": {text[:80]!r}" if text else "")
+                          + (f"（含 {len(img_list)} 张图片）" if img_list else ""))
         t_all = time.monotonic()
-        # QQ→手表过去完全没有长度上限：超长消息可能发送失败、或被手表端截断。
-        # 现在与命令/AI 回复共用同一个单条上限并自动分条；但一条 QQ 消息最多只发
-        # limit*10 字（约 10 条），否则一条长文会刷屏几十条，且失败重试代价过高。
-        try:
-            chunk_limit = int(getattr(self, "_xtc_max_text_chars", 900) or 900)
-        except (TypeError, ValueError):
-            chunk_limit = 900
-        budget = chunk_limit * 10
-        send_text = text
-        if len(text) > budget:
-            marker = "（过长截断）"
-            send_text = text[:max(0, budget - len(marker))] + marker
-            self._log("warning", f"[QQ->小天才] 消息过长（{len(text)} 字），"
-                                 f"仅发送前 {budget} 字（约 {budget // chunk_limit} 条），"
-                                 "余下内容已截断（避免一条消息刷屏几十条）")
-        chunks = split_xtc_text(send_text, chunk_limit)
-        multi = len(chunks) > 1
-        ok = True
+
+        text_ok = True
         sent = 0
+        chunks: list[str] = []
+        multi = False
+        if text:
+            # QQ→手表过去完全没有长度上限：超长消息可能发送失败、或被手表端截断。
+            # 现在与命令/AI 回复共用同一个单条上限并自动分条；但一条 QQ 消息最多只发
+            # limit*10 字（约 10 条），否则一条长文会刷屏几十条，且失败重试代价过高。
+            try:
+                chunk_limit = int(getattr(self, "_xtc_max_text_chars", 900) or 900)
+            except (TypeError, ValueError):
+                chunk_limit = 900
+            budget = chunk_limit * 10
+            send_text = text
+            if len(text) > budget:
+                marker = "（过长截断）"
+                send_text = text[:max(0, budget - len(marker))] + marker
+                self._log("warning", f"[QQ->小天才] 消息过长（{len(text)} 字），"
+                                     f"仅发送前 {budget} 字（约 {budget // chunk_limit} 条），"
+                                     "余下内容已截断（避免一条消息刷屏几十条）")
+            chunks = split_xtc_text(send_text, chunk_limit)
+            multi = len(chunks) > 1
+
+        img_sent = 0
+        img_errors: list[str] = []
+        img_ok = True
         try:
             for idx, chunk in enumerate(chunks, 1):
                 # 每段发送前都记回声：手表轮询读回时每一段都不会被当成新消息/命令。
@@ -211,7 +263,7 @@ class ReverseMixin:
                                          + f": {e}")
                     chunk_ok = False
                 if not chunk_ok:
-                    ok = False
+                    text_ok = False
                     if multi:
                         self._log("error", f"[QQ->小天才] 第 {idx}/{len(chunks)} 段发送失败，"
                                            f"已成功发送 {sent} 段；剩余段不再发送"
@@ -221,24 +273,69 @@ class ReverseMixin:
                 # 逐段写长期历史：重启后读回也不会把已发的段当新消息。
                 # 单段时与下面的全文 mark 等价（重复 mark 无害）。
                 self.history.mark("qq2xtc", chunk)
+
+            if img_list:
+                if not getattr(self.xtc, "supports_send_image", False):
+                    img_ok = False
+                    reason = "当前为 ADB 模式，仅 IM 直连模式支持向手表发送图片"
+                    img_errors.append(reason)
+                    self._log("warning", f"[QQ->小天才] 已跳过 {len(img_list)} 张图片：{reason}")
+                else:
+                    import hashlib
+                    for idx, img in enumerate(img_list, 1):
+                        try:
+                            one_ok, why, raw_bytes, ext = self._push_image_to_xtc(img)
+                        except Exception as e:  # noqa: BLE001
+                            one_ok, why, raw_bytes, ext = False, str(e), b"", ""
+                        if one_ok:
+                            img_sent += 1
+                            # 用内容/URL 哈希写入长期历史防回传，绝不把"图片"写进 echo 表
+                            h_seed = raw_bytes or str(img.get("url") or "").encode("utf-8")
+                            if h_seed:
+                                h = hashlib.sha256(h_seed).hexdigest()[:16]
+                                self.history.mark("qq2xtc", "图片", h)
+                            self._archive_qq_image(
+                                raw_bytes, ext=ext,
+                                user_id=user_id, group_id=group_id,
+                                text_header=text,
+                            )
+                        else:
+                            img_ok = False
+                            if why:
+                                img_errors.append(why)
+                            self._log("error", f"[QQ->小天才] 第 {idx}/{len(img_list)} 张图片发送失败：{why}")
         finally:
             # 队列里还有待发的就继续让路（_send_pending_ts 不刷新，最长 30 秒兜底）
             self._send_pending = not (self._job_queue.empty() and self._fast_queue.empty())
+
+        ok = text_ok and img_ok
         # 带上总耗时：以后"到底慢在哪一步"看这一行就够了（输入阶段/复核阶段也各有日志）
         self._log("info" if ok else "error",
                   f"[QQ->小天才] {'发送成功' if ok else '发送失败'}"
                   + (f"（共 {sent}/{len(chunks)} 段）" if multi else "")
-                  + f"（总 {time.monotonic() - t_all:.1f}s）: {text[:80]!r}")
-        if ok:
+                  + (f"（图片 {img_sent}/{len(img_list)} 张）" if img_list else "")
+                  + f"（总 {time.monotonic() - t_all:.1f}s）"
+                  + (f": {text[:80]!r}" if text else ""))
+        if text and text_ok:
             # 记录到长期历史：即使重启，这条消息也不会被当作"新消息"转发回 QQ
             self.history.mark("qq2xtc", text)
             self._archive_qq_send(text, user_id=user_id, group_id=group_id)
         # 命令类文本（/小天才 …）的"结果"由命令任务自己写回小天才聊天，
         # 不再向 QQ 发"发送成功"确认，避免误导。
-        is_cmd_text = bool(self._xtc_cmd_prefix
+        is_cmd_text = bool(text and self._xtc_cmd_prefix
                            and text.startswith(self._xtc_cmd_prefix))
         if self._confirm_delivery() and (user_id or group_id) and not is_cmd_text:
-            result_msg = ("发送成功：" if ok else "发送失败：") + text
+            summary = text if text else f"[图片 x{len(img_list)}]" if len(img_list) > 1 else "[图片]"
+            if img_list and text:
+                summary = f"{text} [图片 x{len(img_list)}]" if len(img_list) > 1 else f"{text} [图片]"
+            if ok:
+                result_msg = "发送成功：" + summary
+            elif text and text_ok and img_list and not img_ok:
+                err_tip = f"（{img_errors[0]}）" if img_errors else ""
+                result_msg = f"文字已发送，图片发送失败{err_tip}：{summary}"
+            else:
+                err_tip = f"（{img_errors[0]}）" if img_errors else ""
+                result_msg = f"发送失败{err_tip}：" + summary
             if request_id:
                 try:
                     ok_r = self.forwarder.reply_result(request_id, result_msg)
@@ -248,6 +345,25 @@ class ReverseMixin:
                     self._log("warning", f"送达确认回传异常: {e}")
             else:
                 self._send_confirm(user_id, group_id, result_msg)
+
+    def _archive_qq_image(self, data: bytes, *, ext: str = "jpg",
+                          user_id: str = "", group_id: str = "",
+                          text_header: str = "") -> None:
+        """QQ -> 小天才 图片发送成功后归档到 media_store 与 msg_log。"""
+        sender = "QQ"
+        m = re.match(r"^\[(\d{2}-\d{2} \d{2}:\d{2})\] \[(.+?)\] ", text_header or "")
+        if m:
+            sender = m.group(2)
+        media_ref = ""
+        if data and getattr(self, "media_store", None) is not None:
+            try:
+                media_ref = self.media_store.save(data, ext or "jpg", kind="image") or ""
+            except Exception:  # noqa: BLE001 归档失败不影响主流程
+                media_ref = ""
+        self.msgs.append("qq", sender, "[图片]",
+                         source=self._qq_source(user_id, group_id),
+                         source_id=str(group_id or user_id or ""),
+                         media=media_ref)
 
     def _xtc_source(self, contact: str = "") -> str:
         """小天才（手表）侧来源：手表/家长侧在 App 内说的都归这里。

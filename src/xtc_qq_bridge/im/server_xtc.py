@@ -9,7 +9,8 @@
 |---|---|---|
 | 发文字 | 模拟点击输入框 | `cmd 40` 单聊消息 |
 | 收消息 | 读界面气泡 | `cmd 12` 同步拉取 |
-| 图片/表情 | 截屏取图 | 暂不支持（返回 None） |
+| 收图片/表情 | 截屏/缓存取图 | 解析 `msgNewContent`/`content` 并下载 |
+| 发图片 | 暂不支持 | `media_upload` 上传/透传 + `cmd 40` 图片帧 |
 
 配置项（`config.yaml`）：
 
@@ -377,6 +378,8 @@ class ServerXiaotiancai:
 
     # 本实现不读屏、不点击：初始化流程据此跳过"前台/启动/学按钮坐标"这些界面步骤
     uses_ui = False
+    # 桥接反向发图能力开关：ADB 版不支持向手表发图，IM 版支持
+    supports_send_image = True
 
     def chat_view_bounds(self, *args, **kwargs):
         return None
@@ -458,6 +461,55 @@ class ServerXiaotiancai:
             return True
         self.log("warning", f"[IM] 发送失败 code={code}")
         return False
+
+    def _get_uploader(self):
+        uploader = getattr(self, "_media_uploader", None)
+        if uploader is not None:
+            return uploader
+        from .media_upload import ImMediaUploader
+
+        srv = self.cfg.get("im") or self.cfg.get("server") or {}
+        uploader = ImMediaUploader(
+            mode=str(srv.get("upload_mode") or "auto"),
+            space_type=str(srv.get("upload_space_type") or "im"),
+            max_bytes=srv.get("max_send_image_bytes", 5 * 1024 * 1024),
+            cred=self.cred,
+            webhook_url=str(srv.get("upload_webhook_url") or ""),
+            webhook_token=str(srv.get("upload_webhook_token") or ""),
+            logger=self.log,
+        )
+        self._media_uploader = uploader
+        return uploader
+
+    def send_image(self, data: bytes = b"", *, url: str = "", ext: str = "",
+                   caption: str = "") -> tuple[bool, str]:
+        """向当前已打开的联系人发送一张图片，返回 `(是否成功, 失败原因)`。"""
+        if not self._current_peer:
+            why = "IM 模式未打开会话，无法发送图片"
+            self.log("warning", why)
+            return False, why
+        uploader = self._get_uploader()
+        media, err = uploader.prepare(data=data, url=url, ext=ext)
+        if media is None:
+            self.log("warning", f"[IM] 图片准备/上传失败：{err}")
+            return False, err
+        code = self._with_session(lambda s: s.send_image(
+            self._current_peer,
+            media.download_url,
+            width=media.width,
+            height=media.height,
+            track_md5=media.md5,
+            url_deadline=media.url_deadline,
+            cfg=self.cred,
+        ))
+        if code == 200:
+            dim = f"{media.width}x{media.height}" if media.width and media.height else "未知尺寸"
+            self.log("info", f"[IM] 已发送图片 -> {self._current_contact}"
+                             f"（{media.ext}, {dim}, source={media.source}）")
+            return True, ""
+        why = f"IM 服务端拒收图片帧（code={code}）"
+        self.log("warning", f"[IM] {why}")
+        return False, why
 
     def get_latest_message(self, *args, **kwargs):
         """界面版签名：(contact, text, time_label, own_text, own_recent)。

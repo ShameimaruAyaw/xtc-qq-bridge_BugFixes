@@ -551,8 +551,9 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin,
             try:
                 kind = job[0]
                 if kind == "send":
-                    _, text, user_id, group_id, request_id = job
-                    self._do_send_job(text, user_id, group_id, request_id)
+                    _, text, user_id, group_id, request_id = job[:5]
+                    images = job[5] if len(job) > 5 else None
+                    self._do_send_job(text, user_id, group_id, request_id, images=images)
                 elif kind == "forward":
                     # 小天才 -> QQ 的转发放在工作线程做：插件要等 QQ 侧真实结果才回包
                     # （最长 30 秒），放在轮询线程里会把"读屏"一起拖住。

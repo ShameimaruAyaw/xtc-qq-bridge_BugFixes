@@ -754,3 +754,77 @@ def _jpeg_scan(data: bytes, pos: int, w: int, h: int, order: list, qt: dict,
         rgb[o + 1] = max(0, min(255, int(yv - 0.344136 * cb - 0.714136 * cr)))
         rgb[o + 2] = max(0, min(255, int(yv + 1.772 * cb)))
     return {"w": bw, "h": bh, "rgb": bytes(rgb), "cover": None}
+
+
+def image_info(data: bytes) -> tuple[str, int, int]:
+    """按文件头魔数解析图片格式与像素尺寸，返回 `(ext, width, height)`。
+
+    纯标准库实现（不引入 Pillow），支持 PNG / GIF / JPEG / WebP。
+    无法识别或头部截断时安全返回 `(ext, 0, 0)`，绝不抛异常。
+    """
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 4:
+        return "", 0, 0
+    buf = bytes(data)
+    # PNG: 8B 签名 + IHDR chunk (len=4B, 'IHDR'=4B, width=4B, height=4B)
+    if buf.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(buf) >= 24 and buf[12:16] == b"IHDR":
+            w, h = struct.unpack_from(">II", buf, 16)
+            return "png", int(w), int(h)
+        return "png", 0, 0
+    # GIF: 'GIF87a' / 'GIF89a' + width(2B LE) + height(2B LE)
+    if buf[:6] in (b"GIF87a", b"GIF89a"):
+        if len(buf) >= 10:
+            w, h = struct.unpack_from("<HH", buf, 6)
+            return "gif", int(w), int(h)
+        return "gif", 0, 0
+    # WebP: 'RIFF' <size> 'WEBP' + ('VP8 ' | 'VP8L' | 'VP8X')
+    if len(buf) >= 12 and buf[:4] == b"RIFF" and buf[8:12] == b"WEBP":
+        if len(buf) >= 30:
+            chunk = buf[12:16]
+            if chunk == b"VP8X":
+                w = 1 + int.from_bytes(buf[24:27], "little")
+                h = 1 + int.from_bytes(buf[27:30], "little")
+                return "webp", w, h
+            if chunk == b"VP8 " and buf[23:26] == b"\x9d\x01\x2a":
+                w, h = struct.unpack_from("<HH", buf, 26)
+                return "webp", w & 0x3FFF, h & 0x3FFF
+            if chunk == b"VP8L" and buf[20] == 0x2F:
+                bits = struct.unpack_from("<I", buf, 21)[0]
+                w = (bits & 0x3FFF) + 1
+                h = ((bits >> 14) & 0x3FFF) + 1
+                return "webp", w, h
+        return "webp", 0, 0
+    # JPEG: FF D8 FF ... 扫描 SOF 段（0xC0..0xCF，排除 DHT/JPG/DAC）
+    if buf[:3] == b"\xff\xd8\xff":
+        i = 2
+        n = len(buf)
+        sof_markers = {
+            0xC0, 0xC1, 0xC2, 0xC3,
+            0xC5, 0xC6, 0xC7,
+            0xC9, 0xCA, 0xCB,
+            0xCD, 0xCE, 0xCF,
+        }
+        while i + 1 < n:
+            if buf[i] != 0xFF:
+                i += 1
+                continue
+            while i < n and buf[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = buf[i]
+            i += 1
+            if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7 or marker == 0x01:
+                continue
+            if i + 2 > n:
+                break
+            seg_len = struct.unpack_from(">H", buf, i)[0]
+            if seg_len < 2 or i + seg_len > n:
+                break
+            if marker in sof_markers and seg_len >= 7:
+                h, w = struct.unpack_from(">HH", buf, i + 3)
+                return "jpg", int(w), int(h)
+            i += seg_len
+        return "jpg", 0, 0
+    return "", 0, 0
+
