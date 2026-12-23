@@ -81,17 +81,49 @@ class LoginMixin:
         return rows
 
     @staticmethod
+    def _is_code_field(node) -> bool:
+        """是不是**短信验证码**输入框（缺陷 B4）。
+
+        短信登录页的「验证码」框和密码框一样都是 EditText，只看"是不是第二个输入框"
+        就会把密码填进验证码框；必须按控件自身的语义识别：
+        - resource-id 末段含 verify/vcode/captcha/code/sms 等字样；
+        - hint/文案含「验证码 / 短信码 / 校验码 / 获取验证码」。
+
+        放在密码判定**之前**：一个框只要明确写着"验证码"，就绝不能再被当成密码框。
+        """
+        try:
+            rid = (node.get("resource-id", "") or "").split("/")[-1].lower()
+            blob = ((node.get("text", "") or "")
+                    + (node.get("content-desc", "") or "")
+                    + (node.get("hint", "") or ""))
+        except Exception:  # noqa: BLE001 个别假节点/异常属性不影响判定
+            return False
+        if any(w in rid for w in ("country", "area")):
+            return False          # 区号/国家码选择框不是短信验证码
+        if any(w in rid for w in ("verify", "vcode", "captcha", "smscode", "sms_code",
+                                  "checkcode", "check_code")):
+            return True
+        # 「code」这个词很常见，只认末段以 code 结尾或 _code 片段（et_login_code 等）；
+        # 不做任意子串匹配，避免把 encode/decode 之类的名字误判。
+        if rid.endswith("code") or "code_" in rid or "_code" in rid:
+            return True
+        return any(w in blob for w in ("验证码", "短信码", "校验码", "获取验证码"))
+
+    @staticmethod
     def _edit_field_role(node) -> str:
-        """输入框的语义角色：`'password'` / `'account'` / `''`（认不出来）。
+        """输入框的语义角色：`'password'` / `'account'` / `'code'` / `''`（认不出来）。
 
         登录页不同版本/机型上输入框的**顺序**并不可靠（有用例把验证码框排在最前、
         也有把密码框放在手机号上面的），所以必须按控件本身的语义定位：
+        - 验证码框（resource-id/hint/文案命中验证码）-> `'code'`；
         - password="true"、resource-id 末段含 pwd/pass/password、文案含「密码」-> 密码框；
         - resource-id 末段含 phone/mobile/tel/account/user/email、文案含
           「手机号/账号/用户名/邮箱」-> 账号（手机号）框。
-        先判密码：账号框的提示文案有时也带"账号密码登录"这类底栏文字之外的内容，
-        密码特征更专一。
+        先判验证码、再判密码：账号框的提示文案有时也带"账号密码登录"这类底栏文字之外
+        的内容，密码特征更专一；而"验证码"框一旦被误判成密码框，密码就会填错地方。
         """
+        if LoginMixin._is_code_field(node):
+            return "code"
         rid = ""
         try:
             rid = (node.get("resource-id", "") or "").split("/")[-1].lower()
@@ -117,29 +149,53 @@ class LoginMixin:
         隐藏框），或两个框的上下顺序变化，密码就会被填进错误的框 —— 轻则登录失败，
         重则触发安全验证/风控。这里先按 resource-id / hint / 文案语义定位；
         语义定位不全时才退回"按 y 序取前两个"，并记 debug 日志说明发生了退化。
+
+        **验证码框绝不能补成密码框**（缺陷 B4）：短信登录页是「手机号 + 验证码」，
+        旧实现"只识别出一个角色、界面上正好两个输入框 -> 另一个补齐"会把验证码框
+        当成密码框，密码于是被填进「验证码」。现在的规则：
+        * 补齐只用于另一个框**确实无法识别语义**（role == ''）的通用输入框；
+        * 页面上只要有明确的验证码框、又没同时找到账号+密码，就直接返回 (None, None)
+          —— 不补齐、也不做 y 序兜底，让 `_is_account_login_page()` 判否并触发
+          "点账号密码登录切页"。
         """
         if edits is None:
             edits = self.adb.find_elements(root, class_name="EditText")
         if len(edits) < 2:
             return None, None
         account = password = None
+        has_code = False
         for n in edits:
             role = self._edit_field_role(n)
-            if role == "password" and password is None:
+            if role == "code":
+                has_code = True
+            elif role == "password" and password is None:
                 password = n
             elif role == "account" and account is None:
                 account = n
         if account is not None and password is not None and account is not password:
             return account, password
-        # 只识别出一个角色、且界面上正好两个输入框：另一个就是这个角色
-        if len(edits) == 2:
-            if account is not None and password is None:
-                password = edits[0] if edits[1] is account else edits[1]
-            elif password is not None and account is None:
-                account = edits[0] if edits[1] is password else edits[1]
+        # 只识别出一个角色、且界面上正好两个输入框：另一个必须是**无法识别语义**的
+        # 通用框才补齐（有验证码框时不补，见上）。
+        if len(edits) == 2 and not has_code:
+            other = None
+            if account is not None:
+                other = edits[0] if edits[1] is account else edits[1]
+            elif password is not None:
+                other = edits[0] if edits[1] is password else edits[1]
+            if other is not None and self._edit_field_role(other) == "":
+                if account is not None and password is None:
+                    password = other
+                elif password is not None and account is None:
+                    account = other
             if account is not None and password is not None:
-                self.log("debug", "登录页只按语义定位到一个输入框，另一个按剩余控件补齐")
+                self.log("debug", "登录页只按语义定位到一个输入框，另一个按剩余通用控件补齐")
                 return account, password
+        if has_code:
+            # 有验证码框却没有同时定位到账号+密码 -> 这是短信登录页（或结构未知的
+            # 混合页），宁可返回 None 让上层去切"账号密码登录"，也不能猜。
+            self.log("debug", "登录页存在验证码输入框，未同时找到账号+密码，"
+                              "不按账密页处理（避免把密码填进验证码框）")
+            return None, None
         # 完全定位不到（或识别结果落在同一个节点）：退回按 y 序取前两个
         ordered = sorted(edits, key=lambda n: (self._bounds(n) or (0, 0, 0, 0))[1])
         self.log("debug",
@@ -377,6 +433,10 @@ class LoginMixin:
         旧实现只数 `len(EditText) >= 2`（缺陷 A4）：登录页多一个输入框（验证码、
         搜索框等）就会被误认为账密页；改为与真正填表使用**同一套定位逻辑**
         （`_pick_login_edits`），判定与填表就不会各说各话。
+
+        短信登录页（手机号 + 验证码）必须返回 False（缺陷 B4）：`_pick_login_edits`
+        识别出验证码框后不会把它补成密码框、也不会走 y 序兜底，于是这里判否，
+        上层才会去点「账号密码登录」切页，而不是把密码填进验证码框。
         """
         account, password = self._pick_login_edits(root)
         return account is not None and password is not None

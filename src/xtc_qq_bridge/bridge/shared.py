@@ -26,10 +26,63 @@ from ..xiaotiancai import LOGIN_LOGGED_IN, LOGIN_NOT_LOGGED_IN, LOGIN_UNKNOWN
 from .. import runtime_paths
 
 
+def split_xtc_text(text: str, limit: int = 900) -> list[str]:
+    """把要发往手表的文本切成每段长度 ≤ limit 的列表（供长回复自动分条）。
+
+    为什么需要：小天才聊天输入框对单条文字有上限，旧实现直接在 900 字处
+    `text[:900] + "（过长截断）"` 截断，用户看不到后半段；QQ→手表方向更是
+    完全没有上限。统一成"单条上限 + 自动分条"后，超长内容只丢格式不丢内容。
+
+    切分规则（刻意保持简单、可预期）：
+    * 优先在换行处断开，尽量让每段是完整的若干行（读起来自然）；
+    * 单行本身超过 limit 时按 limit 硬切（否则那一段永远放不进去）；
+    * 不产生空段；返回值拼接起来 **与原文完全一致**（换行符也保留），
+      是否截断由调用方自己决定。
+    """
+    s = "" if text is None else str(text)
+    if not s:
+        return []
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 900
+    limit = max(1, limit)
+    if len(s) <= limit:
+        return [s]
+
+    chunks: list[str] = []
+    cur = ""
+    # keepends=True 才能保证原文（含换行）不丢；splitlines 也把 "\r\n" 当一个整体
+    for line in s.splitlines(keepends=True):
+        if len(cur) + len(line) <= limit:
+            cur += line
+            continue
+        if cur:
+            chunks.append(cur)
+            cur = ""
+        # 单行超长：按 limit 硬切；余下的部分留给后续行继续拼，避免产生碎段
+        while len(line) > limit:
+            chunks.append(line[:limit])
+            line = line[limit:]
+        cur = line
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+
 def make_forwarder(cfg: dict, logger=None):
-    """按 config.forward.mode 构造转发器。"""
+    """按 config.forward.mode 构造转发器。
+
+    未知/空 mode 会显式报错（SystemExit），不再落到 LogForwarder：后者 send()
+    恒返回 True，会把"没有真正发送"的消息标记成已转发并写进 7 天历史，
+    QQ 侧永远收不到也不会补发。配置加载（config.load_config）已经拦过一遍，
+    这里再拦是针对直接调 API / 旧配置文件绕过加载器的场景。
+    """
+    from ..config import normalize_forward_mode
+
     fwd = (cfg.get("forward") or {})
-    mode = fwd.get("mode", "log")
+    mode = normalize_forward_mode(fwd.get("mode", "log"))
     if mode == "plugin":
         pc = fwd.get("plugin", {})
         from ..plugin_client import PluginClient

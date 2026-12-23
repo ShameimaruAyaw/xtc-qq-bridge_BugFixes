@@ -18,15 +18,15 @@ Release Notes 只负责"这次谁参与了"；想永久铭记全部历史贡献�
 ::
 
     # 自动推断上一个预发布/上一个稳定版，输出到 stdout（CI 里用）
-    GITHUB_TOKEN=xxx python scripts/release_contributors.py --repo owner/name --tag 1.1.0-alpha.2
+    GITHUB_TOKEN=xxx python scripts/release_contributors.py --repo owner/name --tag 2.0.0-alpha.2
 
     # 把贡献者段落追加到一份已有的手写说明后面
     GITHUB_TOKEN=xxx python scripts/release_contributors.py \\
-        --repo owner/name --tag 1.1.0-alpha.2 \\
-        --base-body .github/release-notes/1.1.0-alpha.2.md --out release_body.md
+        --repo owner/name --tag 2.0.0-alpha.2 \\
+        --base-body .github/release-notes/2.0.0-alpha.2.md --out release_body.md
 
     # 不联网，只渲染已知数据（测试/调试用）
-    python scripts/release_contributors.py --tag 1.1.0-alpha.2 --offline \\
+    python scripts/release_contributors.py --tag 2.0.0-alpha.2 --offline \\
         --all-contributors alice,bob --new-contributors alice
 
 设计取舍
@@ -102,7 +102,7 @@ def _sort_key(tag: str):
     info = parse_version(tag)
     if info is None:
         return (0, 0, 0, 0, 0)
-    # 正式版给一个比任何预发布阶段都大的序号，确保 1.1.0 排在 1.1.0-rc.1 之后。
+    # 正式版给一个比任何预发布阶段都大的序号，确保 2.0.0 排在 2.0.0-rc.1 之后。
     stage_rank = 9 if not info["stage"] else _STAGE_ORDER.get(info["stage"], 0)
     return (info["major"], info["minor"], info["patch"], stage_rank, info["num"])
 
@@ -118,7 +118,7 @@ def pick_previous_stable(tags, current: str) -> str:
 
 
 def pick_previous_prerelease(tags, current: str) -> str:
-    """`current` 之前**最近的同版本线预发布**（如 1.1.0-alpha.2 的上一个是 alpha.1）。
+    """`current` 之前**最近的同版本线预发布**（如 2.0.0-alpha.2 的上一个是 alpha.1）。
 
     只在同一个 base（major.minor.patch）内找；找不到则退化为"上一个稳定版"
     之后、当前版本之前的任意预发布，再找不到返回空串。
@@ -433,7 +433,7 @@ def _read_text(path: str) -> str:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description="生成发布说明的贡献者段落（预发布=差异+累计，正式版=仅累计）")
-    ap.add_argument("--tag", required=True, help="要发布的 tag（如 1.1.0-alpha.2）")
+    ap.add_argument("--tag", required=True, help="要发布的 tag（如 2.0.0-alpha.2）")
     ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""),
                     help="owner/name（默认取 GITHUB_REPOSITORY）")
     ap.add_argument("--base-body", default="", help="已有的手写说明文件，贡献者段落会追加其后")

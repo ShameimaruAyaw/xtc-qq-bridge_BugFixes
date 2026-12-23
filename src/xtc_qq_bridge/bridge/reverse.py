@@ -15,14 +15,21 @@ def _allow_values(value, field: str, warn) -> set[str]:
         插件侧表现为"桥接未连接"；
       * 带引号的字符串 `allow_from: "10001"` -> 被当成可迭代对象逐个字符拆成
         {'1','0'}，配置里的号码被静默拒绝。
-    归一规则：str 视为**单个值**（不拆字符）；list/tuple 逐项转 str；
-    其它类型（int/dict/...）忽略并告警，让用户知道要加引号或写成列表。
+    归一规则：str 视为**单个值**（不拆字符）；int/float 视为单个号码
+    （YAML 里 `allow_from: 10001` 不带引号就是数字，这是最常见的正确写法）；
+    list/tuple 逐项转 str；其它类型（bool/dict/...）忽略并告警。
+
+    命名以单下划线开头是历史原因；**命令侧 `_qq_scope` 也 import 它** ——
+    两条链路必须用同一份归一语义，否则 `/小天才 提醒` 按字符拆群号永远匹配不上。
     """
     if value is None:
         return set()
     if isinstance(value, str):
         v = value.strip()
         return {v} if v else set()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        # bool 是 int 的子类，必须显式排除（`allow_from: true` 是配置错误，不是号码 True）
+        return {str(value)}
     if isinstance(value, (list, tuple)):
         return {str(x).strip() for x in value
                 if x is not None and str(x).strip()}
@@ -170,19 +177,58 @@ class ReverseMixin:
             return
         self._log("info", f"[QQ->小天才] 开始发送: {text[:80]!r}")
         t_all = time.monotonic()
-        ok = False
+        # QQ→手表过去完全没有长度上限：超长消息可能发送失败、或被手表端截断。
+        # 现在与命令/AI 回复共用同一个单条上限并自动分条；但一条 QQ 消息最多只发
+        # limit*10 字（约 10 条），否则一条长文会刷屏几十条，且失败重试代价过高。
         try:
-            ok = self._push_text_to_xtc(text, tag="QQ->小天才")
-        except Exception as e:  # noqa: BLE001 单条发送异常不能让工作线程退出
-            self._log("warning", f"[QQ->小天才] 发送异常: {e}")
-            ok = False
+            chunk_limit = int(getattr(self, "_xtc_max_text_chars", 900) or 900)
+        except (TypeError, ValueError):
+            chunk_limit = 900
+        budget = chunk_limit * 10
+        send_text = text
+        if len(text) > budget:
+            marker = "（过长截断）"
+            send_text = text[:max(0, budget - len(marker))] + marker
+            self._log("warning", f"[QQ->小天才] 消息过长（{len(text)} 字），"
+                                 f"仅发送前 {budget} 字（约 {budget // chunk_limit} 条），"
+                                 "余下内容已截断（避免一条消息刷屏几十条）")
+        chunks = split_xtc_text(send_text, chunk_limit)
+        multi = len(chunks) > 1
+        ok = True
+        sent = 0
+        try:
+            for idx, chunk in enumerate(chunks, 1):
+                # 每段发送前都记回声：手表轮询读回时每一段都不会被当成新消息/命令。
+                # 媒体占位文本除外 —— 所有照片的文本都是"图片"，记进回声表会让后续
+                # 真实照片被当成"自己发的"而跳过（见函数开头注释）。
+                if not self._is_media_placeholder(chunk):
+                    self.echo.mark(chunk)
+                try:
+                    chunk_ok = self._push_text_to_xtc(chunk, tag="QQ->小天才")
+                except Exception as e:  # noqa: BLE001 单段发送异常不能让工作线程退出
+                    self._log("warning", f"[QQ->小天才] 发送异常"
+                                         + (f"（第 {idx}/{len(chunks)} 段）" if multi else "")
+                                         + f": {e}")
+                    chunk_ok = False
+                if not chunk_ok:
+                    ok = False
+                    if multi:
+                        self._log("error", f"[QQ->小天才] 第 {idx}/{len(chunks)} 段发送失败，"
+                                           f"已成功发送 {sent} 段；剩余段不再发送"
+                                           "（避免整条重发造成前文重复）")
+                    break
+                sent += 1
+                # 逐段写长期历史：重启后读回也不会把已发的段当新消息。
+                # 单段时与下面的全文 mark 等价（重复 mark 无害）。
+                self.history.mark("qq2xtc", chunk)
         finally:
             # 队列里还有待发的就继续让路（_send_pending_ts 不刷新，最长 30 秒兜底）
             self._send_pending = not (self._job_queue.empty() and self._fast_queue.empty())
         # 带上总耗时：以后"到底慢在哪一步"看这一行就够了（输入阶段/复核阶段也各有日志）
         self._log("info" if ok else "error",
                   f"[QQ->小天才] {'发送成功' if ok else '发送失败'}"
-                  f"（总 {time.monotonic() - t_all:.1f}s）: {text[:80]!r}")
+                  + (f"（共 {sent}/{len(chunks)} 段）" if multi else "")
+                  + f"（总 {time.monotonic() - t_all:.1f}s）: {text[:80]!r}")
         if ok:
             # 记录到长期历史：即使重启，这条消息也不会被当作"新消息"转发回 QQ
             self.history.mark("qq2xtc", text)

@@ -4,6 +4,15 @@ from __future__ import annotations
 
 from .shared import *  # noqa: F401,F403
 
+# 截图指纹表的实例锁惰性创建用：core.py 不在本轮可改范围（它只把 `_screenshot_fwd`
+# 初始化成普通 dict，也没有配套锁），所以实例锁在这里补。这把模块级锁只保护
+# "创建实例锁 / 把 dict 换成 OrderedDict"这一瞬间，不参与日常读写，避免热路径争抢。
+_SCREENSHOT_LOCK_CREATE = threading.Lock()
+
+# 原图可能晚到的收尾余量（秒）：媒体等待窗口到点后，还可能有最后一轮取图/落盘，
+# 指纹要比等待窗口多活一会儿才能覆盖这个尾巴（口径见 `_screenshot_guard_ttl`）。
+_SCREENSHOT_TTL_SLACK = 120.0
+
 
 class ForwardingMixin:
     """转发与补投：目标分发、失败补投、内容级护栏"""
@@ -110,6 +119,157 @@ class ForwardingMixin:
             self._fwd_clock[key] = float(epoch)
         while len(self._fwd_clock) > 200:      # 只留最近若干条，避免无限增长
             self._fwd_clock.pop(next(iter(self._fwd_clock)), None)
+
+    # ------------------------------------------------------------ 媒体身份（哈希 / 截图指纹）
+    @staticmethod
+    def _media_fingerprint(data) -> str:
+        """媒体字节的短指纹（16 位 sha1）；算不出来返回空串（当作"没有指纹"）。"""
+        if not data:
+            return ""
+        try:
+            return hashlib.sha1(data).hexdigest()[:16]
+        except Exception:  # noqa: BLE001 指纹算不出来宁可多发一次，也不要漏发
+            return ""
+
+    def _media_identity_seen(self, contact, text: str, mhash: str) -> bool:
+        """同一张图片/表情是否已经处理过（历史库 / **正在异步转发**的短期去重表）。
+
+        为什么两处都要查：入队时 `_queue_forward` 打的是 `label or media_hash` 这个点；
+        无时间标签的媒体 label 为空，打的就是 media_hash 点，而轮询路径的**首次**判重只看
+        label，查不到。异步转发还没跑完时 history 里也还没写上哈希键 —— 于是同一张图
+        会被下一轮再入队一次（d2e4d48 引入的回归）。这里统一成"内容哈希身份"判重入口，
+        实时、补发、等待重试三条路径共用，保证正在转发中的同一张图不会被再次入队。
+        """
+        if not mhash:
+            return False
+        if self.history.seen("xtc", contact or "", text, mhash):
+            return True
+        return bool(self.dedup.seen(("xtc", contact or "", text, mhash)))
+
+    def _screenshot_guard_ttl(self) -> float:
+        """以截图发过的指纹有效期（秒）。
+
+        口径：必须覆盖「原图可能晚到」的**整个窗口**，而不是只看内容护栏的 300 秒。
+        `_media_retry_max_wait`（默认 1800 秒，core.py 初始化）是媒体等待原图的上限；
+        到点之前原图随时可能落盘，落盘后才会走到"是不是已经按截图发过"的判定。
+        旧口径 `max(60, content_dedup_secs)` 只有 300 秒 —— 301 秒后拿到原图时，
+        历史里只有截图哈希、对不上原图哈希，同一张照片于是被再发一次（A4 遗留问题）。
+        现在取 `max(内容护栏, 等待窗口 + 120 秒收尾余量)`，并不低于 60 秒：
+        即使把内容护栏配成 0（关闭），这条防重复保护仍然生效。
+        """
+        try:
+            wait = float(getattr(self, "_media_retry_max_wait", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            wait = 0.0
+        try:
+            content = float(self._forward_content_guard or 0.0)
+        except (TypeError, ValueError):
+            content = 0.0
+        return max(60.0, content, wait + _SCREENSHOT_TTL_SLACK)
+
+    def _screenshot_guard_capacity(self) -> int:
+        """截图指纹表的容量上限（条）：按 TTL 窗口内的极端到达速率估算。
+
+        为什么要跟着 TTL 调：容量 50 是按旧 TTL（300 秒）拍的；TTL 拉长到
+        1800+120 秒后，50 条只够覆盖几分钟，连续发图就会把仍在窗口内的指纹挤掉，
+        等于又把 A4 放回来。照片只能人工拍，按 5 秒一张的极端速率估算窗口内上限，
+        再夹到 [200, 2000]：下限保证正常发图不互相挤掉，上限防止异常大配置撑爆内存。
+        超出容量时淘汰最旧的（保留最近）；代价是极高速率下极早的指纹可能提前失效，
+        但那种速率下同一张照片也不会拖到窗口末尾才落盘。
+        """
+        ttl = self._screenshot_guard_ttl()
+        return int(min(2000.0, max(200.0, ttl / 5.0 + 32.0)))
+
+    def _screenshot_table(self):
+        """返回 (数据锁, 指纹表)，必要时惰性创建。
+
+        为什么要在本文件里绕一圈：`_screenshot_fwd` 由 core.py 初始化成普通 dict，
+        也没有配套锁，而本轮只允许改 forwarding.py。于是用"模块级创建锁 + 双重检查"
+        惰性补一把**实例级**数据锁，并把 dict 换成 OrderedDict（最旧淘汰用
+        `popitem(last=False)` 才是 O(1)，`next(iter(...))` 在空表上还会 StopIteration）。
+        模块级锁只在首次创建时用一次，日常读写只竞争实例锁。
+        """
+        lock = getattr(self, "_screenshot_fwd_lock", None)
+        table = getattr(self, "_screenshot_fwd", None)
+        if lock is not None and isinstance(table, collections.OrderedDict):
+            return lock, table
+        with _SCREENSHOT_LOCK_CREATE:
+            lock = getattr(self, "_screenshot_fwd_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._screenshot_fwd_lock = lock
+            table = getattr(self, "_screenshot_fwd", None)
+            if not isinstance(table, collections.OrderedDict):
+                # 迁移已有条目：切换瞬间可能已经记了几条，不能丢
+                table = collections.OrderedDict(table or {})
+                self._screenshot_fwd = table
+        return lock, table
+
+    def _remember_screenshot_forward(self, contact, text: str,
+                                     sticker: dict | None) -> None:
+        """记下"这条消息是以**气泡截图**发出去的"（用截图内容当这条消息的视觉指纹）。
+
+        为什么需要：照片先按气泡截图发出（原图还没落盘），几秒后原图落盘，下一轮读到
+        同一气泡时取到的是**另一份字节**，内容哈希从 A 变成 B —— 历史/判重都对不上，
+        同一张照片于是再发一次（A4）。截图与气泡一一对应（同一气泡每次截图几乎逐字节
+        相同），所以这里存**截图指纹**：后续拿到原图时先比指纹，同一个气泡就不再发。
+        只存 sha1、不存图片本体，内存可控；按 TTL + 容量修剪，长期运行不会无限增长。
+
+        并发：轮询线程（入队时打点）与工作线程（`_do_forward_job` 兜底）都会调这里。
+        整段读写/修剪都持**实例锁**，避免一个线程迭代时另一个线程改大小
+        （`RuntimeError: dictionary changed size during iteration`），也避免修剪误删
+        另一个线程刚写入、马上要用的指纹。
+        """
+        data = (sticker or {}).get("data")
+        if (sticker or {}).get("source") != "screenshot":
+            return
+        fp = self._media_fingerprint(data)
+        if not fp:
+            return
+        key = (contact or "", text or "", fp)
+        now = time.monotonic()
+        ttl = self._screenshot_guard_ttl()
+        cap = self._screenshot_guard_capacity()
+        lock, table = self._screenshot_table()
+        with lock:
+            # 先按时间清过期：过期项留着只会白占容量
+            for k in [k for k, ts in table.items() if now - ts > ttl]:
+                table.pop(k, None)
+            table[key] = now
+            table.move_to_end(key)          # 同一指纹重记也算"最近"
+            # 容量上限：淘汰最旧的（OrderedDict 按插入顺序，即"保留最近"）
+            while len(table) > cap:
+                table.popitem(last=False)
+
+    def _screenshot_already_sent(self, contact, text: str,
+                                 sticker: dict | None) -> bool:
+        """这条消息是不是**已经按气泡截图发过**（现在拿到的是同一气泡的原图）。
+
+        判据：本轮为找原图而抠下的那张气泡截图（`sticker["ref"]`，见 `_capture_media_now`）
+        的指纹，与"已按截图发出"的记录一致。不同照片的内容不同、指纹必然不同 ——
+        不会把真正另一张照片误判成重复；两张**内容完全相同**的照片本来就是同一条内容，
+        按历史哈希挡住（与既有行为一致）。
+
+        跨重启口径：截图指纹只是**进程内**保护（重启后表为空）；跨重启由 history 里
+        已写入的内容哈希兜底 —— 这里不引入持久化身份（超出本轮范围）。
+        """
+        ref = (sticker or {}).get("ref")
+        fp = self._media_fingerprint(ref)
+        if not fp:
+            return False
+        key = (contact or "", text or "", fp)
+        ttl = self._screenshot_guard_ttl()
+        lock, table = self._screenshot_table()
+        with lock:
+            ts = table.get(key)
+            if ts is None:
+                return False
+            if time.monotonic() - ts > ttl:
+                table.pop(key, None)
+                return False
+            # 刚命中过说明这条仍在用：挪到队尾，容量修剪时优先保住它
+            table.move_to_end(key)
+            return True
 
     def _stale_limit(self) -> float:
         """当前允许补发的最大年龄（秒）：0 = 不限。
@@ -355,6 +515,10 @@ class ForwardingMixin:
         disp = display_label or label
         import time as _t
         _t0 = _t.monotonic()
+        # 以气泡截图发出的消息立刻打指纹（幂等：`_queue_forward` 入队时已打过一次）。
+        # 这里兜住**同步转发**的调用方（如 `--catchup` 把 `_queue_forward` 换成同步版），
+        # 保证"先截图、后原图"在任何入口都只会发一次（A4）。
+        self._remember_screenshot_forward(contact, text, sticker)
         if self._forward_suppressed(contact, text, label):
             self._log("debug", f"[转发] 这条正在补投或刚转发过，跳过: {text[:24]!r}")
             return
@@ -594,6 +758,10 @@ class ForwardingMixin:
                     self._log("info", f"[图片] 取自图片缓存原图：{got.get('kind', '?')} "
                                       f"{len(got['data'])} 字节（{got.get('w')}x{got.get('h')}）")
                     got["label"] = "图片"
+                    # 带上**本轮气泡截图**的字节：同一气泡的截图指纹不变，
+                    # 用来认出"这张原图就是刚才按截图发过的那条消息"（A4）。
+                    if ref:
+                        got["ref"] = ref
                     return got
             if not item:
                 self._log("info", f"[图片] 界面上未找到这条图片消息的气泡（{text!r}），按文字转发")
@@ -624,6 +792,9 @@ class ForwardingMixin:
                 tag = f"，与界面比对 {score:.2f}" if isinstance(score, (int, float)) else ""
                 self._log("info", f"[表情包] 取自{where}：{got.get('kind', '?')} {anim} "
                                   f"{len(got['data'])} 字节（{got.get('w')}x{got.get('h')}）{tag}")
+                # 同上：带上本轮气泡截图，供"先截图、后原图"的同一条消息识别（A4）
+                if ref:
+                    got["ref"] = ref
                 return got
         if ref:
             self._log("info", f"[表情包] 没有可信原图（{name!r}），发界面气泡截图 "

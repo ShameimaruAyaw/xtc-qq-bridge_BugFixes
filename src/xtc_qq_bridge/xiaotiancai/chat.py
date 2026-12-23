@@ -11,6 +11,15 @@ def _norm_name(text: str) -> str:
     return re.sub(r"[\s\u3000]+", "", (text or "")).casefold()
 
 
+# 聊天标题里允许出现、且**不参与**名字比较的括号后缀（角色说明，如「童武洋（家长）」）。
+# 为什么只认这几个而不是无脑剥掉所有括号：无脑剥会把「小宝（1班）」和「小宝（2班）」
+# 当成同一个人 —— 那正是 B3 要避免的"把消息读给/发给别人"，只是换了个入口回来。
+_TITLE_ROLE_SUFFIXES = frozenset({
+    "家长", "家长端", "爸爸", "妈妈", "父亲", "母亲", "爷爷", "奶奶",
+    "外公", "外婆", "姥爷", "姥姥", "监护人",
+})
+
+
 class ChatMixin:
     """聊天相关：打开会话、联系人查找、读取消息、历史与命令轮询"""
 
@@ -66,8 +75,33 @@ class ChatMixin:
         if not contact:
             self.log("error", "open_chat 缺少联系人昵称（config.yaml -> target.xtc_contact）")
             return False
+        # 已经在聊天窗口时，必须确认**这个**聊天就是目标联系人（缺陷 B3）。
+        # 旧实现只要 Activity 名/聊天页特征成立就 return True：当前停在「奶奶」的
+        # 聊天里而配置联系人是「童武洋」时，读取会读错人、发送也会发错人，而且
+        # 桥接还以为"已经就位"，永远不会导航。标题读不到时按"不匹配"处理 ——
+        # 宁可多导航一次，也不能把消息发给当前打开的那个人。
         if self.is_in_chat():
-            return True
+            cur = self._dump_with_retry(1)
+            if cur is None:
+                # 连界面都读不到时不能盲目按返回键（BACK 可能退到桌面或别的页面），
+                # 也无法确认当前是谁的聊天：本轮直接放弃，交给轮询稍后重试。
+                self.last_open_reason = ("已在聊天窗口但无法读取界面，"
+                                         "无法确认是否目标联系人，本轮不读不发")
+                self._warn_throttled("open_chat_chat_no_dump",
+                                     "打开聊天暂缓：" + self.last_open_reason)
+                return False
+            if self._chat_matches_contact(contact, cur):
+                return True
+            title = self.chat_title(cur)
+            self.log("info", f"当前聊天不是目标联系人（标题={title!r}，目标={contact!r}），"
+                             "先返回消息列表再进入目标聊天")
+            if self._back_to_message_list() is None:
+                self.last_open_reason = (
+                    f"当前聊天不是 {contact!r}（标题={title or '读不到'}），"
+                    "且无法返回消息列表（返回键被键盘/弹窗吞掉？），本轮不读不发")
+                self._warn_throttled("open_chat_wrong_chat",
+                                     "打开聊天失败：" + self.last_open_reason)
+                return False
         # 0) App 不在前台（例如停在桌面/别的窗口）-> 先把它拉到前台，
         #    否则会在桌面上找联系人，然后报"找不到联系人"（实机测试发现的坑）。
         if not self.adb.is_in_foreground(self.package):
@@ -77,7 +111,7 @@ class ChatMixin:
             if self.adb.wake_if_asleep() and self.adb.is_in_foreground(self.package):
                 self.log("info", "设备息屏导致 App 不在前台，唤醒后已回到前台（无需重启 App）")
                 self._dismiss_blockers()
-                if self.is_in_chat():
+                if self._in_target_chat(contact):
                     return True
             else:
                 self.log("info", f"小天才 App 不在前台（当前={self.current_activity() or '未知'}），先启动它")
@@ -85,7 +119,7 @@ class ChatMixin:
                     self.log("warning", "打开聊天失败：小天才 App 未能拉到前台")
                     return False
                 self._dismiss_blockers()
-                if self.is_in_chat():
+                if self._in_target_chat(contact):
                     return True
         self._dismiss_blockers()
         # 读到界面之前先查看登录态：未登录时没必要去找联系人
@@ -110,14 +144,32 @@ class ChatMixin:
             self.log("info", f"打开聊天暂缓：{self.last_open_reason}，稍后自动重试")
             return False
         try:
-            # 进来先确认一次：万一 Activity 名不认识，界面特征也能证明"已经在聊天页"
+            # 进来先确认一次：万一 Activity 名不认识，界面特征也能证明"已经在聊天页"。
+            # 但**仍要核对标题**：这里可能是从错误聊天返回后界面切换的中间态，
+            # 直接 return True 就把"标题不对"的聊天当成目标了（缺陷 B3）。
             if self.looks_like_chat_page(root):
-                return True
+                if self._chat_matches_contact(contact, root):
+                    return True
+                title = self.chat_title(root)
+                self.last_open_reason = (f"当前聊天不是 {contact!r}（标题={title or '读不到'}），"
+                                         "无法确认进入的是目标聊天")
+                self._warn_throttled("open_chat_wrong_chat",
+                                     "打开聊天失败：" + self.last_open_reason)
+                return False
             # 消息列表通常就是首页（"微聊"）：先在当前页找，找不到再切 Tab / 滑动查找
+            # 注意：走到这里必须**确实不在聊天页**（上面已判过）。这一层是显式闸门：
+            # 聊天页里绝不能进入下面的 `_find_contact_node`（text_contains 兜底会命中气泡）。
+            if not self._can_click_contact(root):
+                self.last_open_reason = ("当前仍像聊天页（离开失败/界面切换中），"
+                                         "不在聊天页里找/点联系人")
+                self._warn_throttled("open_chat_still_in_chat",
+                                     "打开聊天失败：" + self.last_open_reason)
+                return False
             node = self._find_contact_node(root, contact)
             if node is None:
                 root = self._switch_to_message_tab(root) or root
-                node = self._find_contact_node(root, contact)
+                if self._can_click_contact(root):
+                    node = self._find_contact_node(root, contact)
             if node is None and self.looks_like_message_list(root):
                 # 联系人可能在屏幕外：列表页才滑动（避免在别的页面误滑）
                 node, _visible = self._scroll_find_contact(contact, root)
@@ -140,30 +192,157 @@ class ChatMixin:
                 return False
             self.adb.tap_element(node)
 
-            # 等待进入聊天；若误入别的页面/弹窗遮挡，先清弹窗再点一次
+            # 等待进入聊天；若误入别的页面/弹窗遮挡，先清弹窗再点一次。
+            # 进入后还要用**标题**确认是目标联系人（缺陷 B3）：只凭 Activity 名
+            # return True，点错行/联系人重名时会停在别人的聊天里。
             deadline = time.time() + 12
             reclick = 0
+            mismatch = 0
             while time.time() < deadline:
                 if self.is_in_chat():
-                    return True
+                    cur = self._dump_with_retry(1)
+                    title = self.chat_title(cur) if cur is not None else ""
+                    if not title:
+                        # 已经在聊天页、但标题节点读不到：这次是**刚点了目标联系人**
+                        # 进来的，"点对了"本身就是证据；标题节点缺失的机型上不能因此
+                        # 永远判失败（与入口处"未知聊天标题为空 -> 导航"的选择相反）。
+                        self.log("debug", f"已进入聊天页，但读不到标题；按已进入处理"
+                                          f"（目标={contact!r}）")
+                        return True
+                    if self._chat_matches_contact(contact, cur):
+                        return True
+                    # 标题不是目标：可能点错了行，或界面还在切换；继续等下一轮
+                    mismatch += 1
+                    self.log("warning", f"已进入聊天页但标题={title!r} 与目标 {contact!r} 不符，"
+                                        "继续等待/重试")
+                    if mismatch >= 2:
+                        # 连续两轮都是别人的聊天：先退回消息列表重新点。退不回去就
+                        # 明确失败 —— **绝不能**停在聊天页里找/点联系人（气泡会被
+                        # text_contains 兜底命中并 tap，等于在别人的聊天里乱点，B3）。
+                        back_root = self._back_to_message_list()
+                        if back_root is None:
+                            self.log("warning", f"标题={title!r} 不是目标联系人，"
+                                                "且无法返回消息列表，放弃本轮（不点任何节点）")
+                            return False
+                        mismatch = 0
                 act = self.current_activity()
-                if (not act.startswith(self.package)) or "WatchMsg" in act or reclick < 2:
+                if ((not act.startswith(self.package)) or "WatchMsg" in act) and reclick < 2:
                     if self._dismiss_blockers():
                         time.sleep(0.5)
-                    if reclick < 2:
-                        root = self._dump_with_retry(1)   # 无法读取不影响本轮继续等待
-                        if root is not None:
-                            node = self._find_contact_node(root, contact)
-                            if node is not None:
-                                self.adb.tap_element(node)   # 弹窗关掉后重新点联系人
-                        reclick += 1
+                if reclick < 2:
+                    root = self._dump_with_retry(1)   # 无法读取不影响本轮继续等待
+                    # 只有确认已离开聊天页才允许找/点联系人（见 `_can_click_contact`）
+                    if root is not None and self._can_click_contact(root):
+                        node = self._find_contact_node(root, contact)
+                        if node is not None:
+                            self.adb.tap_element(node)   # 弹窗关掉后重新点联系人
+                    else:
+                        self.log("debug", "仍在聊天页（标题不符/界面切换中），本轮不点任何节点")
+                    reclick += 1
                 time.sleep(0.8)
-            self.log("warning", f"点击联系人 {contact} 后未检测到聊天窗口（可能 App 界面有弹窗）")
+            self.log("warning", f"点击联系人 {contact} 后未检测到目标聊天窗口（可能 App 界面有弹窗）")
             return False
         except AdbError as e:
             self.log("warning", f"打开聊天失败: {e}")
             return False
 
+
+    def _chat_matches_contact(self, contact: str, root: ET.Element | None = None) -> bool:
+        """当前聊天标题是不是目标联系人（缺陷 B3 的判定，**严格相等**）。
+
+        为什么不再用 `_name_matches` 的"长度≥2 且互相包含"：那个口径是给**消息列表行**
+        用的（行名可能带"（家长）"之类后缀、不同机型写法有差异），拿来做聊天标题判定
+        太宽 —— `奶奶` 与 `奶奶家`、`小宝` 与 `小宝的妈妈` 都会被判成同一个人，
+        于是桥接会把别人聊天里的消息当孩子消息读走/发出（B3 的隐私泄漏）。
+        现在双方归一（去首尾空白、全/半角括号统一、压缩空格）后必须**相等**；
+        只有「（家长）」这类**角色括号后缀**允许剥掉再比（见 `_TITLE_ROLE_SUFFIXES`）。
+
+        标题读不到（空）时**一律返回 False**：调用方把它当成"不是目标"，
+        宁可多导航一次，也不冒险把消息读/发到当前打开的人。进入目标聊天后的
+        确认由 `open_chat` 的等待循环单独处理（那里刚点过联系人，可以容忍标题缺失）。
+        """
+        title = (self.chat_title(root) or "").strip()
+        if not title:
+            return False
+        want = self._title_key(title)
+        if not want:
+            return False
+        return any(self._title_key(c) == want
+                   for c in self._contact_candidates(contact))
+
+    @classmethod
+    def _title_key(cls, text: str) -> str:
+        """标题/联系人名用于**严格比较**的归一化 key。
+
+        归一：去首尾空白 -> 全角括号统一成半角 -> 压缩连续空白（含全角空格）为一个
+        空格 -> 剥掉「（家长）」这类角色括号后缀。之后**只做相等比较**，
+        不再有任何"互相包含"的放宽。
+        """
+        s = (text or "").strip()
+        # 全角括号/方括号统一成半角：界面写「童武洋（家长）」、配置写「童武洋(家长)」
+        # 时两边要能比得上（反过来也一样）。
+        for a, b in (("（", "("), ("）", ")"), ("［", "["), ("］", "]"),
+                     ("【", "["), ("】", "]")):
+            s = s.replace(a, b)
+        s = re.sub(r"[\s\u3000]+", " ", s).strip()
+        if not s:
+            return ""
+        m = re.match(r"^(?P<head>.*?)\s*[\(\[]\s*(?P<tag>[^\)\]]{1,8})\s*[\)\]]$", s)
+        if m and m.group("tag").strip() in _TITLE_ROLE_SUFFIXES:
+            head = m.group("head").strip()
+            if head:
+                return head
+        return s
+
+    def _can_click_contact(self, root: ET.Element | None) -> bool:
+        """现在能不能去消息列表里"找/点联系人"：必须先确认**已经离开聊天页**。
+
+        为什么：`_find_contact_node` 的最后一层兜底是 `text_contains` —— 在聊天页里
+        它会命中**消息气泡**（气泡正文里恰好提到目标联系人名，例如"童武洋明天来"），
+        一点就把气泡当联系人（点开图片/进错页面/在别人聊天里乱点）。只有
+        `looks_like_chat_page` 为 False（确认已离开聊天页）才允许找联系人、点联系人；
+        否则本轮不点任何东西，由调用方按失败处理。
+        """
+        if root is None:
+            return False
+        if self.looks_like_chat_page(root):
+            return False
+        return True
+
+    def _in_target_chat(self, contact: str) -> bool:
+        """当前是否已在**目标联系人**的聊天页（open_chat 的快路径）。"""
+        if not self.is_in_chat():
+            return False
+        root = self._dump_with_retry(1)
+        return root is not None and self._chat_matches_contact(contact, root)
+
+    def _back_to_message_list(self) -> ET.Element | None:
+        """从聊天页返回消息列表（缺陷 B3 导航用），返回新界面快照；失败返回 None。
+
+        最多按 3 次返回键：桥接用的是 ADBKeyBoard 这类无界面输入法，`ime_shown()`
+        常为 False，第一次 BACK 可能先把键盘（如果确实存在）收起来；仍停在聊天页
+        就再按一次。只有**已经不在聊天页、且 App 仍在前台**才算成功，这样调用方
+        可以复用现有的 `_find_contact_node`/切换 Tab/滑动查找逻辑进入目标聊天。
+        退到桌面时立即返回 None（再按会把 App 彻底退掉），交给外层重新启动 App。
+        """
+        for _ in range(3):
+            try:
+                self.adb.keyevent(4)
+            except AdbError:
+                return None
+            time.sleep(self._delay)
+            root = self._dump_with_retry(1)
+            if root is None:
+                continue
+            if self.looks_like_chat_page(root):
+                continue                       # 还在聊天页（第一次可能只收了键盘）
+            try:
+                if not self.adb.is_in_foreground(self.package):
+                    return None                # 退到桌面了，别再按返回键
+            except AdbError:
+                return None
+            return root
+        return None
 
     def _contact_candidates(self, contact: str) -> list[str]:
         """联系人名的候选写法：原名/去空格；"张三(爸爸)" 这类再取括号前的部分。"""
@@ -579,6 +758,25 @@ class ChatMixin:
             return ""                  # 这个标签是它上面那条消息的
         return chosen[2]
 
+    def _group_label_for_bubble(self, bubble, dates: list) -> str:
+        """气泡所属**时间组**的标签（`dates = [(top, bottom, text)]`，按 top 升序）。
+
+        与 `_label_for_bubble` 的区别：
+        * `_label_for_bubble` 回答"这条消息**自己的**时间"（组内非首条返回 ""），
+          用于显示——避免三条不同消息全被写成组首的 23:47；
+        * 这里回答"这条消息属于**哪个时间组**"：找它上方最近的标签，不做
+          "标签下方第一条气泡必须是它自己"的限制。App 只给组首画一个标签，
+          组内所有气泡共用它，所以同组内的身份完全一致。
+        """
+        b = self._bounds(bubble)
+        if not b or not dates:
+            return ""
+        top = b[1]
+        for _d_top, d_bottom, d_text in reversed(dates):   # dates 按 top 升序
+            if d_bottom <= top + 5:                       # 标签底边在气泡上方
+                return d_text
+        return ""
+
     def _date_count(self, root: ET.Element) -> int:
         return len(self._time_labels(root))
 
@@ -771,14 +969,13 @@ class ChatMixin:
                 continue
             if is_own and not include_own:
                 continue
-            time_label = ""
-            for d_top, d_bottom, d_text in reversed(dates):  # 取气泡上方最近的日期标签
-                if d_bottom <= b[1] + 5:
-                    time_label = d_text
-                    break
+            # 显示用的组标签（同组共用组首时间）
+            time_label = self._group_label_for_bubble(n, dates)
             # 身份标签（`own_label`）：**这条消息自己的**时间，取法和实时路径
             # （`_latest_in_chat` -> `_label_for_bubble`）完全一致。补发与实时两条路径
             # 必须用同源同格式的身份，否则同一条消息会被各转发一次（实测踩过）。
+            # 注意它**不是**命令身份：命令身份用组标签（见 `_own_texts_in_chat`），
+            # 这里保持"自己的时间"，否则同组内不同内容的补发/媒体身份会互相碰撞。
             own_label = self._label_for_bubble(n, dates, all_bubbles)
             out.append({"text": t, "is_own": is_own, "contact": contact,
                         "time_label": time_label, "own_label": own_label, "y_bottom": b[3],
@@ -936,16 +1133,29 @@ class ChatMixin:
 
     def _own_texts_in_chat(self, root: ET.Element, limit: int = 8) -> list[tuple[str, str]]:
         """聊天页内最近若干条"自己发的"消息（新->旧，系统/垃圾已过滤）。
-        返回 [(text, own_label)]。命令可能被送达确认等后续消息盖过（不再是
-        "最新一条"），检测时扫最近几条；身份标签用于区分同文本的再次输入。
 
-        为什么用 `own_label` 而不是 `time_label`（缺陷 A3）：`time_label` 是气泡
-        上方"时间分组"的标签，同一分组里的多条消息共用同一个标签（App 只给组首画
-        标签）。用它当身份，同一时间分组内的两条相同命令会被 `_cmd_text_handled`
-        判成重复，第二条被静默跳过；`own_label` 是**这条消息自己的**时间（取法与
-        实时路径一致），同组内的不同消息不会碰撞。"""
+        返回 [(text, 命令身份标签)]。命令可能被送达确认等后续消息盖过（不再是
+        "最新一条"），检测时扫最近几条。
+
+        **命令身份 = 时间组标签**（`time_label`，即同组所有气泡共用的组首时间；
+        缺陷 B5）。为什么不再用气泡自己的 `own_label`：
+        * `own_label`（见 `_label_for_bubble`）对同组非首条返回 ""，于是同一批
+          相同的重复命令会得到 ["", "", "16:18"] 这样的身份序列。身份**不稳定**：
+          第一轮把 "" 当成新命令执行；列表滚动/组首滚出视野后，同一批气泡的身份
+          又会变成 "16:18"，于是同一条命令被当成新命令再执行一次。
+        * 组标签只由"上方最近的标签"决定，组内每条气泡都相同，不因组首是否还在
+          屏幕上而改变 —— 跨轮询稳定，首条滚出后内层气泡也不会被重跑。
+
+        语义（明确约定）：**同一时间组内的相同命令只执行一次**。同组连发三条
+        `/小天才 帮助` 视为一次输入；要再执行一次，请等下一个时间组（标签变化）
+        重新输入。这条语义与"同一标签重复轮询只执行一次"（`_maybe_xtc_cmd`）一致。
+
+        注意 `own_label` 仍保留在 `_chat_bubbles()` 的返回里，供补发/媒体身份
+        （bridge/core.py 的 `ident`）与 `_pick_bubble` 使用 —— 那些消费方需要的是
+        "每条消息自己的时间"，不能换成组标签，否则同组内不同内容的身份会互相碰撞。
+        """
         items = self._chat_bubbles(root, include_own=True)
-        return [(it["text"], it["own_label"]) for it in reversed(items)
+        return [(it["text"], it.get("time_label") or "") for it in reversed(items)
                 if it["is_own"]][:max(1, limit)]
 
     def get_chat_history(self, count: int = 20,

@@ -99,6 +99,23 @@ def _where(user: str, group: str) -> str:
 def create_webhook_server(bridge, host: str = "127.0.0.1", port: int = 5000,
                           path: str = "/qq_callback", token: str = "",
                           logger=None) -> ThreadingHTTPServer:
+    # 绑定参数在这里再归一一次：除了 CLI 读配置，测试与独立调试也会直接调用本
+    # 函数。旧的 `ThreadingHTTPServer((host, port), Handler)` 在 host="" 时静默
+    # 监听 0.0.0.0、host=None 时抛 TypeError、port=None 时抛 TypeError ——
+    # 直接调用方拿不到任何可读提示。统一成 ValueError（CLI 已按配置校验，见
+    # config.normalize_bind_host / normalize_bind_port）。
+    from .config import normalize_bind_host, normalize_bind_port
+
+    def _warn_bind(msg: str) -> None:
+        _log(logger, "warning", f"[QQ回调] {msg}")
+
+    try:
+        host = normalize_bind_host(host, where="webhook.host", warn=_warn_bind)
+        # port=0 是"让系统分配临时端口"，测试与内部诊断会用，不能当成越界。
+        port = normalize_bind_port(port, where="webhook.port", allow_zero=True)
+    except SystemExit as e:
+        raise ValueError(str(e)) from None
+
     route = _norm_route(path)
     # 同时在跑的回调后台线程上限。旧实现是"每来一个回调就起一个 daemon 线程"，
     # 一次刷屏/被重试风暴打中就会起几百个线程抢 ADB，界面直接乱。

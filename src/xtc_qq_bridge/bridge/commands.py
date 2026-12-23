@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from .shared import *  # noqa: F401,F403
+# 白名单归一与反向链路共用同一份实现：command 侧自己写一套时，字符串写法会被
+# 按字符拆开（`allow_from: "10001"` -> ['1','0',...]），`/小天才 提醒` 永远匹配不上群号。
+from .reverse import _allow_values
 from ..version import about_text
 
 
@@ -47,11 +50,54 @@ class CommandMixin:
             except Exception:  # noqa: BLE001 写盘失败不影响运行
                 pass
 
-    def _cmd_text_handled(self, side: str, text: str, time_label: str) -> bool:
-        """这条命令（同侧同文本同标签）是否已经处理过——用于轮询时跳过重复触发。"""
+    def _cmd_effective_label(self, side: str, text: str, time_label: str) -> str:
+        """命令身份的**有效**时间标签：本次读不到时沿用最近一次非空标签（B5）。
+
+        机制：命令身份是 (侧, 文本, 时间标签)，标签来自 App **当前屏可见**的日期节点
+        （`xiaotiancai/chat.py` 的 `_group_label_for_bubble`）。列表一滚动、组首那个
+        日期节点滚出屏幕，同一条命令的标签就从 "16:18" 变成 ""，身份随之变化 ——
+        `_cmd_text_handled` / `_cmd_done` 都认不出，同一条命令会被再执行一次
+        （用户实测：一次输入 /小天才 帮助，帮助列表回了两遍）。
+
+        语义（有意约定）：
+        * 标签非空 -> 更新缓存并作为身份；
+        * 标签为空 -> 用缓存里 15 分钟内的最近非空标签（新时间组到来时标签不同，
+          仍会执行一次 —— 不会被过度去重）；
+        * **从头到尾读不到标签**（缓存里也没有）时身份为空，同组相同命令只执行一次：
+          宁可不重复执行，也不要每隔 2 秒把同一条命令重跑一遍。
+        * TTL 15 分钟：隔了很久的同一文本更可能是用户重新输入的一条命令，不能
+          无限沿用旧标签把它当成"已执行"。
+        """
         key = (side, (text or "").strip())
         label = (time_label or "").strip()
+        now = time.monotonic()
         with self._cmd_lock:
+            memo = self._cmd_label_memo
+            ttl = float(getattr(self, "_cmd_label_memo_ttl", 900.0))
+            cap = max(1, int(getattr(self, "_cmd_label_memo_cap", 200)))
+            if label:
+                # 先删再插：让"刚用过的标签"排到最新位置，修剪时不会优先被淘汰
+                memo.pop(key, None)
+                memo[key] = (label, now)
+                while len(memo) > cap:
+                    memo.pop(next(iter(memo)))
+                return label
+            hit = memo.get(key)
+            if hit is not None and now - hit[1] <= ttl:
+                return hit[0]
+            return ""
+
+    def _cmd_text_handled(self, side: str, text: str, time_label: str) -> bool:
+        """这条命令（同侧同文本同有效标签）是否已经处理过——轮询时跳过重复触发。"""
+        key = (side, (text or "").strip())
+        label = self._cmd_effective_label(side, text, time_label)
+        with self._cmd_lock:
+            # 失败退避窗口内也当作"已处理"：否则轮询会每 2 秒打印一次"收到命令"
+            # 却入不了队（`_maybe_xtc_cmd` 会挡掉），日志被刷满。退避到期后这里
+            # 重新返回 False，命令自然重试（A6）。
+            rec = self._cmd_retries.get(key)
+            if rec and time.monotonic() < float(rec.get("next") or 0.0):
+                return True
             if self._cmd_seen_text.get(key) == label:
                 return True
             return (side, (text or "").strip(), label) in self._cmd_done
@@ -61,14 +107,19 @@ class CommandMixin:
 
         三层去重，彻底解决"同一条命令被反复执行/反复回复"：
         - pending：已入队未完成 -> 不再重复入队；
-        - done（持久化）：身份相同（侧+文本+时间标签）-> 不再执行，重启也不重复；
-        - **seen_text（会话级）**：同一侧的同一条命令文本，只要 App 时间标签没变，
+        - done（持久化）：身份相同（侧+文本+有效时间标签）-> 不再执行，重启也不重复；
+        - **seen_text（会话级）**：同一侧的同一条命令文本，只要有效时间标签没变，
           就不再处理（含"桥接自己发出去的回复/结果"被读回的情况）。
           标签变了说明是用户新输入的一条（哪怕文本一样），仍会执行。
+        `_cmd_effective_label` 负责把"日期节点滚出屏幕导致标签为空"折叠回上一次的
+        非空标签，否则同一条命令会因身份跳变被再执行一次（B5）。
         """
-        label = (time_label or "").strip()
+        label = self._cmd_effective_label(side, text, time_label)
         key = (side, text)
         with self._cmd_lock:
+            rec = self._cmd_retries.get(key)
+            if rec and time.monotonic() < float(rec.get("next") or 0.0):
+                return                       # 失败退避中：本轮不重试
             if text in self._cmd_pending:
                 # 仍在队列里/正在执行：同一次输入不重复入队；
                 # 若是用户新发的一条（标签变了），把标签更新为新值，
@@ -108,9 +159,11 @@ class CommandMixin:
         reply = None
         try:
             if sub in ("历史消息", "history"):
-                reply = self._cmd_history(args)      # None = 已同步执行并写回聊天
+                # 结果由子命令**自己写回聊天**，返回值是"写回是否成功"：
+                # 必须原样往上返回，失败才能让工作线程复位重试（A6）。
+                return self._settle_cmd_reply(self._cmd_history(args))
             elif sub in ("查看图片", "看图", "image"):
-                reply = self._cmd_view_image(args)
+                return self._settle_cmd_reply(self._cmd_view_image(args))
             elif sub in ("搜索", "search"):
                 reply = self._cmd_search(args)
             elif sub in ("在线人数", "online"):
@@ -128,8 +181,26 @@ class CommandMixin:
             return True
         return self._reply_into_xtc(reply)
 
-    def _cmd_history(self, args: str):
-        """参数：[条数] [来源]。返回 None=已执行（写回聊天）；str=帮助列表（参数错误）。"""
+    def _settle_cmd_reply(self, out) -> bool:
+        """把子命令的返回值归一成"回复是否成功"。
+
+        `历史消息` / `查看图片` 两个子命令的结果是**自己写回聊天 / 发回 QQ** 的，
+        不再走外层 `_reply_into_xtc`，所以它们直接返回 bool（写回是否成功）；
+        参数错误时它们仍返回帮助文本（str），这里再用 `_reply_into_xtc` 发出去。
+        以前这两个命令一律返回 None、外层当成"已回复"，写回失败也记成 done，
+        命令就永久丢了（A6）。
+        """
+        if isinstance(out, bool):
+            return out
+        if not out:
+            return True
+        return bool(self._reply_into_xtc(out))
+
+    def _cmd_history(self, args: str) -> bool | str:
+        """参数：[条数] [来源]。
+
+        返回 bool = 结果已写回聊天（True/False = 写回是否成功）；str = 帮助列表（参数错误）。
+        """
         n = 20
         source = ""
         parts = (args or "").split()
@@ -143,12 +214,14 @@ class CommandMixin:
                 n = 20
             if parts:
                 source = " ".join(parts).strip()
-        # 已处于工作线程：直接同步执行历史读取任务（结果写入小天才聊天）
-        self._do_history_job(n, "", into_chat=True, source=source)
-        return None
+        # 已处于工作线程：直接同步执行历史读取任务（结果写入小天才聊天）。
+        # 返回值必须是"写回是否成功"：失败时调用方不写 done，下一轮重试。
+        return self._do_history_job(n, "", into_chat=True, source=source)
 
-    def _cmd_view_image(self, args: str):
-        """参数：<编码>。返回 None=已执行（图直接发回 QQ）；str=帮助/错误提示。
+    def _cmd_view_image(self, args: str) -> bool | str:
+        """参数：<编码>。
+
+        返回 bool = 已执行（True/False = 回写聊天是否成功）；str = 帮助/参数错误提示。
 
         编码就是 `/小天才 历史消息` 里图片行尾的 `#xxxxxxxx`（去掉 # 输入）。
         允许只写前几位（唯一命中即可），也接受带 # 的写法。
@@ -157,9 +230,9 @@ class CommandMixin:
         if not code:
             return ("用法：/小天才 查看图片 <编码>\n"
                     "编码在 /小天才 历史消息 的图片行尾（#xxxxxxxx），可直接复制。")
-        # 已处于工作线程：直接同步执行（图通过转发器发回 QQ）
-        self._do_history_media_job(code, "")
-        return None
+        # 已处于工作线程：直接同步执行（图通过转发器发回 QQ）；
+        # 结果回写是否成功如实上报，失败才能重试（A6）。
+        return self._do_history_media_job(code, "")
 
     def _cmd_search(self, args: str) -> str:
         if not args:
@@ -250,39 +323,78 @@ class CommandMixin:
     def _reply_into_xtc(self, text: str) -> bool:
         """把命令结果写进小天才聊天（家长侧消息，转发路径按"自己发的"忽略，不会回传 QQ）。
         实测聊天输入支持换行：多行文本（帮助列表/历史消息等）按原样作为一条消息发送，
-        与 QQ 帮助信息的排版一致；超长截断。"""
+        与 QQ 帮助信息的排版一致。
+
+        超长不再截断：按 `xiaotiancai.max_text_chars` 拆成多条，在**同一次**进入目标
+        聊天后依次发送。任何一段失败就停（已发出去的段不撤回，也不重发，避免重复），
+        返回 False 交给命令层重试。单段时日志与返回值语义与旧实现一致。
+        """
         msg = (text or "").strip()
         if not msg:
             return False
-        if len(msg) > 900:
-            msg = msg[:900] + "（过长截断）"
+        try:
+            limit = int(getattr(self, "_xtc_max_text_chars", 900) or 900)
+        except (TypeError, ValueError):
+            limit = 900
+        chunks = split_xtc_text(msg, limit)
         contact = (self.cfg.get("target") or {}).get("xtc_contact", "")
         if not contact:
             self._log("error", "回复小天才需要 config.yaml -> target.xtc_contact")
             return False
+        multi = len(chunks) > 1
+        sent = 0
         with self._op_lock:
-            if not self.xtc.is_in_chat():
-                self.xtc.dismiss_blockers()
-                if not self.xtc.open_chat(contact):
-                    self._log("error", "命令结果写入失败：无法进入小天才聊天窗口")
+            # **无条件**调用 open_chat（它自带标题校验）。`is_in_chat()` 只说明
+            # "停在某个人的聊天窗口"，App 停在「奶奶」聊天里时旧实现会认为已经就位，
+            # 把命令结果直接写进**别人的会话**（B3 的遗留入口）。进不去目标聊天就
+            # 明确失败返回 False（调用方据此不写 done、留在队列里重试）。
+            self.xtc.dismiss_blockers()
+            if not self.xtc.open_chat(contact):
+                self._log("error", "命令结果写入失败：无法进入小天才聊天窗口"
+                                   f"（目标={contact!r}）")
+                return False
+            for idx, chunk in enumerate(chunks, 1):
+                self.echo.mark(chunk)  # 本桥发出的消息，防止（理论上）被读回
+                try:
+                    ok = self.xtc.send_message(chunk)
+                except Exception as e:  # noqa: BLE001
+                    self._log("warning",
+                              (f"命令结果写入异常（第 {idx}/{len(chunks)} 段）: {e}"
+                               if multi else f"命令结果写入异常: {e}"))
+                    ok = False
+                if not ok:
+                    if multi:
+                        self._log("error", f"[xtc命令回复] 第 {idx}/{len(chunks)} 段发送失败"
+                                           f"（已成功发送 {sent} 段；"
+                                           "请检查小天才聊天窗口状态）")
+                    else:
+                        self._log("error", "[xtc命令回复] 发送失败"
+                                           "（请检查小天才聊天窗口状态）")
                     return False
-            self.echo.mark(msg)  # 本桥发出的消息，防止（理论上）被读回
-            try:
-                ok = self.xtc.send_message(msg)
-            except Exception as e:  # noqa: BLE001
-                self._log("warning", f"命令结果写入异常: {e}")
-                ok = False
-        if ok:
-            self._log("info", f"[xtc命令回复] {msg[:150]!r}...")
+                sent += 1
+        if multi:
+            self._log("info", f"[xtc命令回复] 已分 {sent} 段发送: {msg[:150]!r}...")
         else:
-            self._log("error", "[xtc命令回复] 发送失败（请检查小天才聊天窗口状态）")
-        return ok
+            self._log("info", f"[xtc命令回复] {msg[:150]!r}...")
+        return True
 
     def _qq_scope(self) -> tuple[list[str], list[str]]:
-        """白名单范围：webhook.allow_from（私聊）+ allow_groups（群聊）。"""
+        """白名单范围：webhook.allow_from（私聊）+ allow_groups（群聊）。
+
+        归一语义与反向链路（reverse.py 的 `qq_sender_allowed`）**完全一致**：
+        都用 `reverse._allow_values` —— str/int 是单值（不拆字符）、list 逐项转 str。
+        旧实现写的是 `[str(x) for x in (wh.get(...) or [])]`：
+        `allow_from: "10001"` 会被拆成 ['1','0','0','0','1']，于是 `/小天才 提醒`
+        永远匹配不上群号；写成整数则直接 TypeError（A5）。
+        """
         wh = self.cfg.get("webhook") or {}
-        allow_from = [str(x) for x in (wh.get("allow_from") or [])]
-        allow_groups = [str(x) for x in (wh.get("allow_groups") or [])]
+        if not isinstance(wh, dict):
+            # 配置写坏了（例如整段写成了字符串）：按空白名单处理，至少不崩
+            return [], []
+        allow_from = sorted(_allow_values(wh.get("allow_from"), "allow_from",
+                                          self._warn_allow_field_once))
+        allow_groups = sorted(_allow_values(wh.get("allow_groups"), "allow_groups",
+                                            self._warn_allow_field_once))
         return allow_from, allow_groups
 
     @staticmethod

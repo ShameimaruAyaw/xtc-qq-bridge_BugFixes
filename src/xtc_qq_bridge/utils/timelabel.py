@@ -18,6 +18,10 @@ __all__ = ["label_epoch", "abs_label", "ABS_FORMAT"]
 # 绝对标签的统一格式（身份/显示都以它为准）
 ABS_FORMAT = "%m-%d %H:%M"
 
+# 裸 `HH:MM` 标签的“未来”容差：设备时钟可能比本机快一点（实测快 3 分钟，校时
+# 漂移通常也就几分钟）。这段偏差内的标签仍按**今天**算，不能当成“昨天”。
+_FUTURE_TOLERANCE = timedelta(minutes=60)
+
 
 def label_epoch(time_label: str, now: datetime | None = None) -> float | None:
     """把 App 时间标签解析成时间戳；解析不出来返回 None。
@@ -57,11 +61,18 @@ def label_epoch(time_label: str, now: datetime | None = None) -> float | None:
                              second=0, microsecond=0)
         except ValueError:      # 25:99 这类脏标签（UI 文本可能被截断/误读）
             return None
-        if dt > now + timedelta(minutes=2):
-            # 只有时分、却落在**未来**：那只能是**昨天**那条 —— App 的分组标签跨零点后
-            # 还画着旧样子（实测 10-15 16:23 的表情在 10-16 00:00 又出现一次，
-            # 被算成"今天 16:23"：身份变了 -> 重复转发，时间也标错一天）。
-            # 消息不可能来自未来，所以这里一律回退一天。
+        if dt > now + _FUTURE_TOLERANCE:
+            # 裸标签“超前”超过 1 小时：真正的未来消息不存在，这只能是 App 跨零点后
+            # 仍画着的**昨天**分组标签 —— 实测 00:05 还显示 16:23；反过来，昨天下午
+            # 的组标签在今天 13:00 被读到时超前 3 小时 23 分。两种偏差都远大于小时钟
+            # 漂移，必须回退一天，否则身份从“昨天 16:23”翻成“今天 16:23”：同一条
+            # 消息/表情会被当成新消息重发，历史时间也错一天（D3 回归）。
+            #
+            # 为什么阈值取 60 分钟：第一版把 15 分钟~12 小时也当今天，结果昨天下午
+            # 的组标签在今天下午仍算今天（本次要修的翻转）；但只留几分钟又会让设备
+            # 时钟略快的实时消息被当成昨天的旧消息（触发超龄跳过、判重身份漂移）。
+            # 1 小时足以容忍秒级误差与少量校时漂移，又远小于“跨零点残留标签”的偏差
+            # （通常数小时~一整天）。
             dt -= timedelta(days=1)
         return dt.timestamp()
     m = re.fullmatch(r"(昨天|前天)\s*(\d{1,2}):(\d{2})", label)

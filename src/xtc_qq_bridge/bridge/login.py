@@ -197,11 +197,12 @@ class LoginMixin:
                     msgs.append("未登录（未配置账密，请手动登录）")
                 else:
                     msgs.append("无法确认登录态（App 不在前台或界面无法读取，未做登录动作）")
-                # 4) 聊天页：已经在聊天页就不导航
-                if self.xtc.is_in_chat():
-                    msgs.append("已在聊天页")
-                elif contact:
-                    chat_ok = False
+                # 4) 聊天页：**无条件** open_chat（它自带标题校验）。
+                # 旧实现拿 `is_in_chat()` 当"已在聊天页就不导航"：App 停在「奶奶」的
+                # 聊天里时它直接认为就位，接着第 5/6 步会在别人的聊天里清输入框、
+                # 学"发送按钮坐标"，预输入就把 QQ 消息盲点进别人的会话（B3 遗留入口）。
+                chat_ok = False
+                if contact:
                     for _ in range(3):
                         if self.xtc.open_chat(contact):
                             chat_ok = True
@@ -211,8 +212,8 @@ class LoginMixin:
                     msgs.append("已进入聊天" if chat_ok else "未进入聊天")
                 else:
                     msgs.append("未配置联系人")
-                # 5) 文字模式/输入框：只有真的有残留才清空
-                if self.xtc.is_in_chat():
+                # 5) 文字模式/输入框：只有**确认就在目标聊天**里才动输入框
+                if chat_ok:
                     msgs.append(self.xtc.ensure_input_clean())
                     # 6) 顺手学一次"发送按钮坐标"：预输入要用它，学完**重启后的第一条**
                     #    QQ 消息也能 ~1 秒内把文字打进去（只注入一个探针字符随即清空，不发消息）

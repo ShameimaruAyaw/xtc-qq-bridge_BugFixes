@@ -59,6 +59,14 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
             self._log("debug", f"历史媒体仓库初始化失败（历史里将看不到图片）: {e}")
             self.media_store = None
         self._poll_interval = float((cfg.get("xiaotiancai") or {}).get("check_interval", 2))
+        # 发往手表的单条文字上限：超出不再静默截断，而是由 shared.split_xtc_text
+        # 自动拆成多条发送。夹取 50..4000，避免误写 0 无限碎段、或写太大导致发送失败。
+        try:
+            _xtc_max_chars = int(
+                (cfg.get("xiaotiancai") or {}).get("max_text_chars", 900))
+        except (TypeError, ValueError):
+            _xtc_max_chars = 900
+        self._xtc_max_text_chars = max(50, min(_xtc_max_chars, 4000))
         self._heartbeat_interval = float((cfg.get("adb") or {}).get("heartbeat_interval", 10))
         self._login_check_interval = float(
             (cfg.get("xiaotiancai") or {}).get("login_check_interval", 600))
@@ -137,6 +145,9 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
         self._notify_seen: dict[str, float] = {}   # 通知去重：文本 -> 上次发送时刻
         self._log_seen: dict[str, float] = {}      # 日志去重：key -> 上次打印时刻
         self._poll_fail_streak = 0        # 连续"无法读取消息"的轮数（触发界面自愈）
+        # 本轮轮询是否停在"不是目标联系人"的聊天里（缺陷 B3 的轮询侧守卫）：
+        # 为 True 时本轮不读消息、不跑补发，并按冷却尝试导航回目标聊天。
+        self._poll_chat_wrong = False
         self._last_state = ""             # 上一次判定的 App 状态（用于"状态变化才记日志"）
         # 漏消息补发（从最新往回走、撞库即停）：弹窗挡住/界面无法读取期间到达的、
         # 以及启动前积压在聊天里的消息，都会按时间顺序补齐
@@ -183,6 +194,11 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
         # 内容级"刚转发过"护栏：同一联系人 + 同一文本，N 秒内不再重复转发
         # （App 的时间标签会时有时无，光靠"文本+标签"当身份挡不住重复；用户报告的就是这个）
         self._recent_fwd: dict[tuple, float] = {}
+        # "这条消息已经按**气泡截图**发过"的指纹表：(联系人, 文本, 截图指纹) -> monotonic。
+        # 照片先按截图发、原图稍后才落盘时，同一气泡的内容哈希会从 A 变成 B，
+        # 历史/判重都对不上 -> 同一张照片发两次（A4）。截图与气泡一一对应，
+        # 用截图指纹把"截图版"和"原图版"认成同一条消息。
+        self._screenshot_fwd: dict[tuple, float] = {}
         # 同内容最近一次转发的时间（身份标签的 epoch）：用来挡"同内容时间倒流"（标签/时钟漂移）
         self._fwd_clock: dict[tuple, float] = {}
         _fwd = cfg.get("forward") or {}
@@ -276,6 +292,23 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
         # 时间标签也一直不变（同一分钟/解析不出时间），仅靠 (side, text, label) 判重
         # 不足；这里标签一变（说明是用户新输入的一条）才允许再次执行。
         self._cmd_seen_text: dict[tuple[str, str], str] = {}
+        # 会话级"最近一次**非空**命令时间标签"缓存：(side, text) -> (label, monotonic 时刻)。
+        # 为什么需要（B5 遗留）：命令身份 = (侧, 文本, 时间标签)，而标签来自**当前屏可见的
+        # 日期节点**。列表一滚动、组首那个日期节点滚出屏幕，同一条命令的标签就从 "16:18"
+        # 变成 ""，身份随之变化，seen_text/done 都认不出 -> 同一条命令被再执行一次。
+        # 这里记住最近一次非空标签，标签读不到时沿用它（见 commands._cmd_effective_label）。
+        self._cmd_label_memo: dict[tuple[str, str], tuple[str, float]] = {}
+        self._cmd_label_memo_ttl = 900.0     # 15 分钟：更久以前的标签不再沿用
+        self._cmd_label_memo_cap = 200       # 容量上限（长期运行也只有几十条命令）
+        # 命令回复失败的退避/上限状态：(side, text) -> {"fails", "next", "label"}。
+        # 为什么需要（A6 遗留）：失败后复位 seen_text 让下一轮（默认 2 秒）重跑，
+        # 永久失败（例如目标聊天始终进不去）会无限重试、刷满日志；这里按
+        # 5s/15s/60s 退避、最多 3 次，超过后记 warning 并写 done 停止重试。
+        self._cmd_retries: dict[tuple[str, str], dict] = {}
+        # "查看图片"里"图已发出、回执还欠着"的标记：code -> {"ts", "reply_pending"}。
+        # 回执失败重试时只补回执、不把整张图再发一遍（A6 遗留；
+        # 见 history._do_history_media_job）。
+        self._history_media_sent: dict[str, dict] = {}
         self._cmd_done_file = str(runtime_paths.data_path("xtc_cmd_done.json"))
         self._cmd_lock = threading.Lock()
         self._load_cmd_done()
@@ -302,17 +335,33 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
                 if not self.xtc.adb.is_in_foreground(self.xtc.package):
                     self.xtc.launch()
                     self.xtc.settle()
-                if not self.xtc.is_in_chat():
-                    if not self.xtc.open_chat(contact):
-                        self._log("error", f"[补发] 无法打开与「{contact}」的聊天，未能补发")
-                        return 0
-                    self.xtc.settle()
+                # **无条件**调用 open_chat（它自带标题校验）。不能再拿 `is_in_chat()`
+                # 当"已就位"的门槛：那个判断只说明"停在某个人的聊天窗口"，App 停在
+                # 「奶奶」聊天里时旧实现会跳过导航，把奶奶家的私事当成孩子消息补发，
+                # 抬头还写成「小宝」（B3 的遗留入口）。open_chat 失败就明确中止补发，
+                # 绝不能"当前在谁的聊天里就读谁"。
+                if not contact:
+                    self._log("error", "[补发] 未配置 target.xtc_contact，无法确认目标聊天，未能补发")
+                    return 0
+                if not self.xtc.open_chat(contact):
+                    reason = getattr(self.xtc, "last_open_reason", "") or "未知原因"
+                    self._log("error", f"[补发] 无法打开与「{contact}」的聊天（{reason}），未能补发")
+                    return 0
+                self.xtc.settle()
         except Exception as e:  # noqa: BLE001 界面准备失败就直接返回
             self._log("error", f"[补发] 准备界面失败: {e}")
             return 0
         root = self.xtc._dump_with_retry(2)
         if root is None or not self.xtc.is_in_chat(root):
             self._log("error", "[补发] 当前不在聊天页，未能补发")
+            return 0
+        # 进入聊天页后再核对一次标题：open_chat 成功到这次 dump 之间，界面可能被
+        # 弹窗/误触切走（或标题在过渡期读不到）。补发是按**当前聊天窗口**读气泡的，
+        # 一旦不是目标联系人，补出去的就是别人的消息。
+        _matcher = getattr(self.xtc, "_chat_matches_contact", None)
+        if callable(_matcher) and not _matcher(contact, root):
+            self._log("error", f"[补发] 当前聊天不是目标联系人「{contact}」，未能补发"
+                               "（避免把别人的消息补发到 QQ）")
             return 0
         # 没有工作线程：把"入队"改成同步转发，逻辑（去重/原图/顺序）与线上一致
         original = self._queue_forward
@@ -406,6 +455,85 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
             return self._fast_queue, self._fast_queue.get_nowait()
         return self._job_queue, job
 
+    # 失败重试的退避节奏（秒）：第 1/2/3 次失败后分别等 5s / 15s / 60s。
+    _CMD_RETRY_BACKOFF = (5.0, 15.0, 60.0)
+    # 同一条命令最多尝试几次（含第一次）：默认 3 次。超过后记 warning 并写 done，
+    # 避免"永久失败（例如目标聊天始终进不去）"每 2 秒重试一次、无限刷日志（A6）。
+    _CMD_RETRY_MAX = 3
+
+    def _handle_cmd_job(self, text: str) -> bool:
+        """执行一条已入队的 xtc 命令，并维护去重/重试状态（工作线程调用）。
+
+        成功 -> 写 done（身份用**有效标签**，与入队时一致）；
+        失败 -> 先复位会话级判重（不然退避到期也永远重试不了），再走
+        `_cmd_retry_failed` 的退避 + 次数上限，而不是无限重试。
+        抽成方法是为了让回归测试能精确模拟"一轮轮询 + 一次工作线程执行"。
+        """
+        ident = self._cmd_pending.pop(text, None)
+        ok = self._do_cmd_job(text)
+        if ident is None:
+            return ok
+        side, label = ident
+        if ok:
+            with self._cmd_lock:
+                self._cmd_retries.pop((side, (text or "").strip()), None)
+            self._cmd_done_add(side, text, label)
+        else:
+            # 光"不写 done"不够：`_maybe_xtc_cmd` 在入队**之前**就把 (side, text) ->
+            # label 写进了 `_cmd_seen_text`，而 `_cmd_text_handled` 正是靠它判"已处理"。
+            # 不清掉的话即使退避到期也永远不会重新入队（A6 的老问题）。
+            with self._cmd_lock:
+                if self._cmd_seen_text.get((side, (text or "").strip())) == label:
+                    self._cmd_seen_text.pop((side, (text or "").strip()), None)
+            self._cmd_retry_failed(side, text, label)
+        return ok
+
+    def _cmd_retry_failed(self, side: str, text: str, label: str) -> None:
+        """命令回复失败：按 5s/15s/60s 退避，最多 3 次，超限后写 done 停止重试。
+
+        为什么不能像旧实现那样只"复位 seen_text"（A6 留下的口子）：下一轮默认 2 秒
+        就会重新入队，永久失败（目标聊天一直进不去 / 插件掉线）会无限循环、日志刷满，
+        而且命令永远卡在重试里。这里：
+        * 未到上限 -> 记下"下次可重试时刻"（`_cmd_text_handled` 在窗口内当作已处理，
+          不刷日志；到期后自然返回 False 重新入队）；
+        * 到上限 -> 记一条 warning 并**写 done**：这条命令不再重试。用户重新输入时
+          时间标签（有效身份）会变化，仍会照常执行 —— "失败不写 done、成功才写"
+          的语义只在有限次重试内成立。
+        """
+        key = (side, (text or "").strip())
+        now = time.monotonic()
+        max_tries = max(1, int(getattr(self, "_CMD_RETRY_MAX", 3)))
+        backoff_seq = tuple(getattr(self, "_CMD_RETRY_BACKOFF", (5.0, 15.0, 60.0)) or ())
+        with self._cmd_lock:
+            rec = self._cmd_retries.setdefault(key, {"fails": 0, "next": 0.0, "label": ""})
+            rec["fails"] = int(rec.get("fails") or 0) + 1
+            rec["label"] = label or ""
+            fails = rec["fails"]
+            give_up = fails >= max_tries
+            wait = 0.0
+            if give_up:
+                self._cmd_retries.pop(key, None)
+            else:
+                wait = backoff_seq[min(fails - 1, len(backoff_seq) - 1)] if backoff_seq else 0.0
+                rec["next"] = now + max(0.0, float(wait))
+            if len(self._cmd_retries) > 200:
+                # 长期运行兜底：命令文本从屏幕上消失后，退避条目不会被再次访问。
+                # 只保留"还能重试/最近失败"的 200 条，避免无界内存增长。
+                oldest = sorted(self._cmd_retries.items(),
+                                key=lambda kv: float(kv[1].get("next") or 0.0))
+                for stale_key, _rec in oldest[:len(self._cmd_retries) - 200]:
+                    self._cmd_retries.pop(stale_key, None)
+        if give_up:
+            # 写 done 用**有效标签**（与入队时同一个身份），这样日期节点消失后
+            # 同一条命令也不会被当成新命令重跑；新时间组/新输入仍会执行。
+            self._cmd_done_add(side, text, label)
+            self._log("warning",
+                      f"[xtc命令] {text[:24]!r} 连续 {fails} 次回复失败，已停止重试"
+                      "（本地记为已处理；用户重新输入一条新命令仍会执行）")
+            return
+        self._log("debug", f"[xtc命令] 回复失败（第 {fails} 次），{wait:.0f}s 后重试: "
+                           f"{text[:24]!r}")
+
     def _job_worker(self) -> None:
         while self.running:
             picked = self._next_job()
@@ -447,22 +575,11 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
                     _, h_code, h_request_id = job[:3]
                     self._do_history_media_job(h_code, h_request_id)
                 elif kind == "cmd":
-                    # xtc 侧命令（在小天才聊天里输入的 /小天才 xxx，手表侧或家长侧均可）
+                    # xtc 侧命令（在小天才聊天里输入的 /小天才 xxx，手表侧或家长侧均可）。
+                    # 执行成功写 done；失败按退避重试、超过上限后写 done 停止（见
+                    # 本类的 _cmd_retry_failed）—— 旧实现是无限重试。
                     _, text = job
-                    ident = self._cmd_pending.pop(text, None)
-                    ok = self._do_cmd_job(text)
-                    if ok and ident is not None:
-                        # 执行成功 -> 标记为已完成（持久化），同一条消息不再重复执行
-                        self._cmd_done_add(ident[0], text, ident[1])
-                    elif not ok and ident is not None:
-                        # 回复失败：把 seen_text 复位，下一轮轮询才会重新入队。
-                        # 光"不标记 done"不够 —— _maybe_xtc_cmd 在入队**之前**就把
-                        # (side, text) -> label 写进了 _cmd_seen_text，而
-                        # _cmd_text_handled 正是靠它判"已处理"，不清掉就永远不会重试。
-                        with self._cmd_lock:
-                            if self._cmd_seen_text.get((ident[0], text)) == ident[1]:
-                                self._cmd_seen_text.pop((ident[0], text), None)
-                        self._log("debug", f"[xtc命令] 回复失败，下轮重试: {text[:24]!r}")
+                    self._handle_cmd_job(text)
             except Exception as e:  # noqa: BLE001
                 self._log("warning", f"任务处理异常: {e}")
             finally:
@@ -518,14 +635,56 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
                     state, root = self.xtc.app_state_with_root(2)
                     self._log_state(state)
                     xtc_contact = (self.cfg.get("target") or {}).get("xtc_contact", "")
+                    self._poll_chat_wrong = False
                     if state == self.xtc.STATE_CHAT:
-                        # 记下"最近一次确认过就在聊天页"（含标题），"预输入"快发据此放行
-                        self._chat_ok_ts = time.monotonic()
-                        if root is not None:
-                            self._last_ok_read_ts = time.time()
-                        self._chat_ok_title = self.xtc.chat_title(root)
-                        contact, text, time_label, own_text, own_recent = \
-                            self.xtc.get_latest_message(root)
+                        # 注意：`_chat_ok_ts`（"预输入快发的门闩"）**不能在这里无条件
+                        # 刷新**。它是 `_blind_send_allowed` 的放行依据，而那个门闩用
+                        # "包含式"比较标题：停在「奶奶家」聊天里、配置联系人是「奶奶」时
+                        # "奶奶" in "奶奶家" 成立 -> 预输入会把 QQ 消息盲点进别人的聊天
+                        # （B3 在发送侧的泄漏）。只在**标题确认就是目标联系人**时才刷新
+                        # （见下面的 else 分支）。
+                        #
+                        # 注意：`_last_ok_read_ts`（上次成功读界面的时刻）**不能在这里更新**。
+                        # `_stale_limit()` 用它算"中断了多久"来放宽补发的年龄上限；
+                        # 若在补发之前就刷成现在，恢复后的第一轮 gap≈0，放宽永远不生效，
+                        # 中断超过 catchup_max_age 的积压会被当成"太旧"跳过并写进历史，
+                        # 此后再也补不回来（A2）。它必须等补发跑完再刷新（见下面）。
+                        chat_title = self.xtc.chat_title(root)
+                        # 缺陷 B3 的**轮询侧**守卫：`open_chat` 已经会校验聊天标题，但轮询
+                        # 在"已经在聊天页"时根本不会再调它 —— 用户手动切到别人的聊天
+                        # （或上次导航点错）后，桥接会把别人的消息当成孩子的消息转发，
+                        # 甚至会读到并转发隐私内容。标题读得到且与目标不符时：本轮不读
+                        # 消息、不跑补发，并按冷却尝试导航回目标联系人。标题读不到时保持
+                        # 原行为（继续读），避免某些 UI 版本标题节点缺失导致转发整体停摆。
+                        # IM 直连实现没有界面与该方法，`getattr` 取不到时不做这项校验。
+                        _matcher = getattr(self.xtc, "_chat_matches_contact", None)
+                        if (xtc_contact and chat_title and callable(_matcher)
+                                and not _matcher(xtc_contact, root)):
+                            self._poll_chat_wrong = True
+                            self._log_once(
+                                f"poll_wrong_chat:{chat_title[:16]}",
+                                f"当前聊天是 {chat_title!r}，不是目标联系人"
+                                f" {xtc_contact!r}；本轮不读消息，尝试回到目标聊天",
+                                interval=300)
+                            cooldown = 30.0 if self._poll_fail_streak < 5 else 5.0
+                            if time.monotonic() - self._last_chat_open >= cooldown:
+                                self._last_chat_open = time.monotonic()
+                                if not self.xtc.open_chat(xtc_contact):
+                                    reason = self.xtc.last_open_reason or "未知原因"
+                                    self._log_once(f"poll_open_chat:{reason[:24]}",
+                                                   f"回到目标聊天失败：{reason}",
+                                                   interval=300)
+                        else:
+                            # 确认过"就是目标聊天"（或没有标题/没有判定能力）才允许
+                            # "预输入"快发：标题为空时 `_blind_send_allowed` 也会拒绝。
+                            self._chat_ok_ts = time.monotonic()
+                            self._chat_ok_title = chat_title or ""
+                        if self._poll_chat_wrong:
+                            contact, text, time_label, own_text, own_recent = \
+                                (None, None, "", "", [])
+                        else:
+                            contact, text, time_label, own_text, own_recent = \
+                                self.xtc.get_latest_message(root)
                     else:
                         contact, text, time_label, own_text, own_recent = (None, None, "", "", [])
                         if state == self.xtc.STATE_LOGIN:
@@ -570,15 +729,30 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
                 # 注意：聊天窗口模式下 get_latest_message 的 contact 本来就是 None，
                 # 所以这里**不能**用 `contact is not None` 当条件 —— 那样补发永远不会跑
                 # （用户报的"漏掉的消息再也补不上"就是这么来的）。
-                if state == self.xtc.STATE_CHAT:
+                # 停在"不是目标联系人"的聊天里时也不能跑补发：补发会按当前聊天窗口
+                # 读气泡，等于把别人的消息当孩子的消息补出去（B3）。
+                if state == self.xtc.STATE_CHAT and not self._poll_chat_wrong:
                     try:
                         self._forward_backlog(root, contact or "")
                     except Exception as e:  # noqa: BLE001
                         self._log("warning", f"补发流程异常: {e}")
+                    # **补发之后**才刷新"上次成功读界面"：补发里的 `_stale_limit()` 要拿到
+                    # "距上次成功读界面"的真实间隔（中断 3 小时 -> gap≈3 小时 -> 年龄上限
+                    # 放宽到 3 小时+60 秒），这样积压消息不会被误判超龄；连续运行时 gap 只有
+                    # 一个轮询间隔，仍然只补 catchup_max_age 以内的（A2）。
+                    # 读不到界面（root 为 None）时不刷新，下一轮继续按中断时长放宽；
+                    # 补发被"等原图/扫描上限"截断时也不刷新（见 `_backlog_complete`）——
+                    # 否则下一轮立刻恢复严格，还没轮到补的积压会被当成"太旧"永久丢掉。
+                    if root is not None and getattr(self, "_backlog_complete", True):
+                        self._last_ok_read_ts = time.time()
                 # 连续无法读取任何东西（且不在聊天页/被弹窗挡住）-> 自愈
                 if not text and not own_recent:
                     self._poll_fail_streak += 1
-                    if self._poll_fail_streak in (6, 20) or self._poll_fail_streak % 60 == 0:
+                    # 停在别人聊天里时由上方的 B3 守卫负责导航回目标聊天；
+                    # 这里不再叠加一次"界面自愈"导航（两边同时点会互相打断）。
+                    if (not self._poll_chat_wrong
+                            and (self._poll_fail_streak in (6, 20)
+                                 or self._poll_fail_streak % 60 == 0)):
                         with self._op_lock:
                             state = self.xtc.recover(
                                 (self.cfg.get("target") or {}).get("xtc_contact", ""))
@@ -719,10 +893,22 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
                                 self._media_retry_clear(mkey)
                                 skip_media = False
                                 mhash = self._media_hash(sticker)
-                                if mhash and self.history.seen("xtc", contact or "",
-                                                               text, mhash):
+                                # 判重必须用**同一个身份**：入队时 `_queue_forward` 打的是
+                                # `label or media_hash` 点，无时间标签的媒体打的就是这个哈希点，
+                                # 而上面的首次判重只看 label，查不到；异步转发还没写完 history
+                                # 时同一张图会被下一轮再次入队（A1）。
+                                if mhash and self._media_identity_seen(contact, text, mhash):
                                     self._log("info", "[跳过] 这张图片/表情之前已转发过"
                                                       f"（内容相同），不再重复: {text[:24]!r}")
+                                    skip_media = True
+                                elif mhash and self._screenshot_already_sent(contact, text,
+                                                                            sticker):
+                                    # 同一气泡"先截图、后原图"：内容哈希会变，但气泡截图指纹不变
+                                    # （A4）。顺手把原图哈希也记进历史：截图指纹只在短窗口内有效，
+                                    # 之后靠历史里的哈希继续挡，避免安静一段时间后又发一遍原图。
+                                    self._log("info", "[跳过] 这条图片/表情已经按气泡截图发过，"
+                                                      f"原图不再重复: {text[:24]!r}")
+                                    self.history.mark("xtc", contact or "", text, mhash)
                                     skip_media = True
                                 elif mhash and not label:
                                     label = mhash      # 无标签：用内容哈希当身份
@@ -811,7 +997,13 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
 
         返回补发条数。命令文本与系统提示只跳过、不作为停止边界。
         """
+        # 本轮补发是否"走到底"：被"等原图/扫描上限"截断时置 False。
+        # 轮询据此决定要不要刷新 `_last_ok_read_ts`（见 _poll_loop 里的说明）——
+        # 截断时刷新会让下一轮立刻恢复严格，中断期间还没轮到补的积压被当"太旧"丢掉。
+        self._backlog_complete = False
         if not self._catchup_enabled:
+            # 没有补发需求：从"读到界面"的角度看这一轮是完整的
+            self._backlog_complete = True
             return 0
         try:
             bubbles = self.xtc._chat_bubbles(root, include_own=False)
@@ -843,6 +1035,9 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
         scanned = 0
         hit_store = False          # 本屏里撞到过"库里已有"的消息（日志/调试用）
         stop_all = False           # 需要整体停止（超龄 / 超出扫描上限 / 媒体在等）
+        # 是否被"扫描上限/等原图/条数上限"截断（还没走到底）：截断时下一轮还要继续补，
+        # 不能让 `_last_ok_read_ts` 被刷新（否则中断期间的积压会被误判超龄，见 A2）
+        truncated = False
         steps: list[int] = []      # 向上滚动过的位移，最后按原路滚回底部
         # 深度扫描：普通轮询在"这一屏全是已处理的"时停；深度扫描无视已处理、一直翻到上限，
         # 用来找回被埋在已处理消息下面的漏发消息（实测前一天的图片在 3 屏之上）。
@@ -865,6 +1060,7 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
                     scanned += 1
                     if scan_limit and scanned > scan_limit:
                         stop_all = True
+                        truncated = True         # 还有没扫到的消息，下一轮接着补
                         break
                     text = (it.get("text") or "").strip()
                     if not text:
@@ -898,8 +1094,14 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
                         self._log("debug", f"[补发] 这条媒体没有时间标签，按无标签补发: "
                                           f"{text[:24]!r}")
                     stale_limit = self._stale_limit()
-                    if stale_limit > 0:
-                        age = self._label_age(ident or disp_lbl)
+                    # 只按**这条消息自己的时间标签**（ident）判年龄。
+                    # 没有标签时**不能**退回 `disp_lbl`：那是"上一条已入库消息的时间"的
+                    # 显示兜底估算，不是这条消息的时间 —— 安静两小时后新来的无标签照片
+                    # 会被当成"两小时前的旧消息"跳过，还会把空身份 (文本, "") 写进 7 天历史，
+                    # 此后所有无标签图片/表情都命中历史被静默丢弃（A3）。
+                    # 无标签媒体交给后面的内容哈希去重；无标签文字仍走"只看文本"的保守判重。
+                    if stale_limit > 0 and ident:
+                        age = self._label_age(ident)
                         if age is not None and age > stale_limit:
                             # 太旧的积压消息不转发：它必然排在已发过的更新消息后面（错位）。
                             # 只提示一次并注意，随后静默；再往上的消息只会更旧，本轮直接停止。
@@ -950,6 +1152,7 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
                             if deep:
                                 continue
                             stop_all = True
+                            truncated = True     # 这条的图还没就绪，下一轮还要继续补
                             break
                         # 与实时路径同一纪律：取图必须在界面锁内完成。
                         # QQ->手表 的发送线程会点输入框、打字、写"发送成功"提示，
@@ -964,10 +1167,18 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
                                 self._op_lock.release()
                         if sticker is not None:
                             mhash0 = self._media_hash(sticker)
-                            if mhash0 and self.history.seen("xtc", contact or "",
-                                                            text, mhash0):
+                            # 与实时路径同一套身份：内容哈希 + "已经按截图发过"的气泡指纹。
+                            # 补发取到图时同样要查短期去重表 —— 上一轮可能刚入队、还在异步
+                            # 转发（history 还没写哈希键），只查 history 会再入队一次（A1）。
+                            if mhash0 and self._media_identity_seen(contact, text, mhash0):
                                 self._log("info", "[补发] 这张图片/表情之前已转发过"
                                                   f"（内容相同），跳过: {text[:24]!r}")
+                                hit_store = True
+                                continue
+                            if mhash0 and self._screenshot_already_sent(contact, text, sticker):
+                                self._log("info", "[补发] 这条图片/表情已经按气泡截图发过，"
+                                                  f"原图不再重复: {text[:24]!r}")
+                                self.history.mark("xtc", contact or "", text, mhash0)
                                 hit_store = True
                                 continue
                             if mhash0 and not ident:
@@ -982,6 +1193,7 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
                             if deep:
                                 continue     # 深度扫描：跳过它，继续往上找更早的消息
                             stop_all = True
+                            truncated = True     # 本条还没发出去，下一轮继续
                             break
                     ident_key = (text, ident or "")
                     if ident_key in seen_idents:
@@ -1056,6 +1268,7 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
         if steps:
             self._log("debug", f"[补发] 为了找更早的消息向上滚动了 {len(steps)} 屏（已滚回底部）")
 
+        self._backlog_complete = not truncated
         if not pending:
             return 0
         pending.reverse()                           # 变成 旧 -> 新 的顺序转发
@@ -1063,6 +1276,8 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
             self._log("warning", f"[补发] 待补 {len(pending)} 条，超过上限 {self._catchup_max}，"
                                  f"先补最早的 {self._catchup_max} 条（下一轮继续）")
             pending = pending[:self._catchup_max]
+            # 还有没轮到的（下一轮继续）：同样算"没走到底"，别刷新读界面时刻
+            self._backlog_complete = False
         self._log("info", f"[补发] 有 {len(pending)} 条消息库里没有，按时间顺序补发")
 
         sent = 0
@@ -1138,6 +1353,16 @@ class MessageBridge(MediaMixin, ForwardingMixin, ReverseMixin, LoginMixin, Histo
         # 去重键的身份部分：优先时间标签，其次是内容哈希。
         # 媒体占位文本在不同照片之间相同，只用标签会让无标签照片互相判重。
         self.dedup.mark(("xtc", contact or "", text, label or media_hash or ""))
+        if media_hash and media_hash != label:
+            # 有标签的媒体把**内容哈希**也打上点：App 的时间标签时有时无（同一张图这轮读到
+            # "10:00"、下轮读不到），身份会在"标签"和"哈希"之间跳变。两个身份都记，
+            # 下一轮用哪个身份来判重都能命中；否则异步转发还没写完 history 时会再入队一次（A1）。
+            self.dedup.mark(("xtc", contact or "", text, media_hash))
+        # 这条消息是以**气泡截图**发出去的：立刻记下截图指纹。
+        # 必须在这里（轮询线程、入队时）打点，而不是等工作线程真正发出时才记 ——
+        # 异步转发可能比下一轮轮询还慢，那时的历史里还没有任何哈希键，
+        # 下一轮取到原图就会把同一张照片再发一遍（A4）。
+        self._remember_screenshot_forward(contact, text, sticker)
         # 注意：内容级护栏（_recent_fwd_seen）**不在这里**打点 —— 打点必须发生在
         # "真的要发出去"那一刻（见 _do_forward_job），否则刚入队的这条会被自己挡掉。
         self._job_queue.put(("forward", contact, text, label or "", sticker,

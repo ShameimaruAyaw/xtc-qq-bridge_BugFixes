@@ -137,6 +137,10 @@ target:
 xiaotiancai:
   package: "com.xtc.watch"
   main_activity: ".MainActivity"
+  max_text_chars: 900                            # 发往手表的单条文字上限（50..4000）。
+                                                 # 超出自动拆成多条发送（优先按换行断开），
+                                                 # 不再像旧版那样静默截断；命令结果与
+                                                 # QQ→手表转发都受这个上限约束。
   # cmd_prefix: "/"                              # 手表侧命令前缀（默认 /）：改为其它符号可避免与
                                                  # 正常聊天内容冲突，例如 "#"、"//"；留空则命令功能关闭
   # check_interval: 2                            # 轮询间隔（秒），由 performance.profile 决定
