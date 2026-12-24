@@ -311,12 +311,16 @@ def create_webhook_server(bridge, host: str = "127.0.0.1", port: int = 5000,
                 return
 
             if data.get("post_type") == "message" or data.get("source") == "astrbot":
-                # 走到这里只有两种情况：消息是空的（回环/纯命令），
-                # 或者"有内容/图片但没通过白名单"（extract_message 已打过白名单那行日志）。
+                # 走到这里有三种情况：空消息、仅含被过滤的特殊内容、或不在白名单。
                 if raw_msg or images:
-                    _log(logger, "info",
-                         f"[QQ回调] 未转发：来源={_where(user, group)} 不在白名单"
-                         "（webhook.allow_from / allow_groups）")
+                    if not bridge.qq_sender_allowed(user, group):
+                        _log(logger, "info",
+                             f"[QQ回调] 未转发：来源={_where(user, group)} 不在白名单"
+                             "（webhook.allow_from / allow_groups）")
+                    else:
+                        _log(logger, "info",
+                             f"[QQ回调] 已忽略：来源={_where(user, group)} "
+                             "仅包含非文字/图片的特殊消息（已按规则过滤）")
                 else:
                     _log(logger, "info",
                          f"[QQ回调] 未转发：来源={_where(user, group)} 没有可转发的内容"
@@ -340,6 +344,94 @@ def _strip_cq_images(text: str) -> str:
         return text
     cleaned = re.sub(r"\[CQ:image(?:,[^\]]*)?\]", "", text)
     return cleaned.strip()
+
+
+def _format_at_mention(qq: str, name: str = "") -> str:
+    """把 @ 提及统一转为可读文本：@all -> @全体成员，其余优先 @昵称，退回 @QQ号。"""
+    q = str(qq or "").strip()
+    n = str(name or "").strip().lstrip("@")
+    if q.lower() == "all":
+        return "@全体成员"
+    if n:
+        return f"@{n}"
+    if q:
+        return f"@{q}"
+    return ""
+
+
+def _is_qq_card_text(body: str) -> bool:
+    """判断纯文本是否为被适配器扁平化的 QQ JSON/XML 卡片消息。"""
+    s = (body or "").strip()
+    if not s:
+        return False
+    low = s.lower()
+    if low.startswith("<?xml") or (low.startswith("<msg") and ("</msg>" in low or "serviceid=" in low or "brief=" in low)):
+        return True
+    if s.startswith("{") and s.endswith("}") and len(s) >= 16:
+        try:
+            obj = json.loads(s)
+        except Exception:  # noqa: BLE001 不是合法 JSON 就当普通文本
+            return False
+        if isinstance(obj, dict) and isinstance(obj.get("app"), str) and obj.get("app", "").strip():
+            if any(k in obj for k in ("meta", "ver", "prompt", "view", "config")):
+                return True
+    return False
+
+
+def filter_special_text(text: str) -> str:
+    """过滤 QQ 消息文本中的特殊内容：保留纯文字与 @ 提及，剔除其余 CQ 码及 JSON/XML 卡片。
+
+    若文本带有插件转发头 `[MM-DD HH:MM] [昵称] <正文>`，仅对正文过滤；
+    正文过滤后为空时整条返回空串（不留下孤立的发送者头部）。
+    """
+    import html
+    import re
+
+    if not text or not isinstance(text, str):
+        return ""
+
+    prefix = ""
+    body = text
+    m_hdr = re.match(r"^(\[\d{2}-\d{2} \d{2}:\d{2}\] \[.+?\] )(.*)$", text, flags=re.DOTALL)
+    if m_hdr:
+        prefix, body = m_hdr.group(1), m_hdr.group(2)
+
+    # 1) 处理 CQ 码：[CQ:at,...] 转为 @昵称/@QQ号/@全体成员，其余 [CQ:...] 一律剔除
+    if "[CQ:" in body:
+        def _replace_cq(m: re.Match) -> str:
+            ctype = m.group(1).lower()
+            params = m.group(2) or ""
+            if ctype != "at":
+                return ""
+            qm = re.search(r"(?:^|,)qq=([^,\]]+)", params)
+            nm = re.search(r"(?:^|,)name=([^,\]]+)", params)
+            qq = html.unescape(qm.group(1).strip()) if qm else ""
+            name = html.unescape(nm.group(1).strip()) if nm else ""
+            return _format_at_mention(qq, name)
+
+        body = re.sub(r"\[CQ:([a-zA-Z0-9_-]+)(?:,([^\]]*))?\]", _replace_cq, body)
+
+    body = body.strip()
+    # 2) 过滤被扁平化成纯文本的 JSON/XML 卡片
+    if _is_qq_card_text(body):
+        return ""
+    if not body:
+        return ""
+    return (prefix + body) if prefix else body
+
+
+def _filter_special_enabled(bridge) -> bool:
+    """读取 config.yaml -> webhook.filter_special_messages（默认 True）。"""
+    cfg = getattr(bridge, "cfg", None)
+    if not isinstance(cfg, dict):
+        return True
+    wh = cfg.get("webhook")
+    if not isinstance(wh, dict) or "filter_special_messages" not in wh:
+        return True
+    val = wh.get("filter_special_messages")
+    if isinstance(val, str):
+        return val.strip().lower() not in ("0", "false", "no", "off")
+    return bool(val)
 
 
 def extract_images(data: dict, max_images: int = _MAX_IMAGES_PER_MSG) -> list[dict]:
@@ -425,22 +517,45 @@ def extract_message(data: dict, bridge, logger=None):
     返回要发到小天才的文本，不通过返回 None。
 
     注意：动作类请求（login/init/...）返回 None，由调用方按 action 分派。
+    开启 `webhook.filter_special_messages`（默认开启）时，仅保留纯文字与 @ 提及，
+    剔除语音/视频/文件/卡片/合并转发/小黄脸/引用等特殊消息段。
     """
+    filter_on = _filter_special_enabled(bridge)
     if data.get("post_type") == "message":
         # OneBot v11 HTTP 上报
-        msg = data.get("raw_message") or ""
         user = str(data.get("user_id") or "")
         group = str(data.get("group_id") or "")
         if not bridge.qq_sender_allowed(user, group):
             return None
+        segs = data.get("message")
+        if filter_on and isinstance(segs, list):
+            parts: list[str] = []
+            for seg in segs:
+                if not isinstance(seg, dict):
+                    continue
+                stype = str(seg.get("type") or "").lower()
+                sd = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+                if stype == "text":
+                    t = str(sd.get("text") or "")
+                    if t:
+                        parts.append(t)
+                elif stype == "at":
+                    at_txt = _format_at_mention(sd.get("qq") or "", sd.get("name") or "")
+                    if at_txt:
+                        parts.append(at_txt)
+            msg = filter_special_text("".join(parts))
+        else:
+            raw = str(data.get("raw_message") or "")
+            msg = filter_special_text(raw) if filter_on else raw
         return msg or None
     if data.get("source") == "astrbot":
         # AstrBot 插件转发格式
-        msg = data.get("message") or ""
         user = str(data.get("user_id") or "")
         group = str(data.get("group_id") or "")
         if not bridge.qq_sender_allowed(user, group):
             return None
+        raw = str(data.get("message") or "")
+        msg = filter_special_text(raw) if filter_on else raw
         return msg or None
     return None
 

@@ -346,8 +346,15 @@ class Main(star.Star):
             rest = rest.strip()
             if sub in ("发送", "send"):
                 images = await self._extract_event_images(event)
+                orig_rest = rest
+                if self._filter_special_enabled():
+                    rest = self._clean_special_text(rest)
                 if not rest and not images:
-                    event.set_result(event.plain_result("用法：/小天才 发送 <文本>（可附带图片）"))
+                    if orig_rest:
+                        event.set_result(event.plain_result(
+                            "消息仅包含不支持转发的特殊内容（已过滤，仅支持纯文字、图片和 @ 提及）"))
+                    else:
+                        event.set_result(event.plain_result("用法：/小天才 发送 <文本>（可附带图片）"))
                     return
                 await self._send_flow(event, rest, images=images)
             elif sub in ("登录", "login"):
@@ -388,18 +395,19 @@ class Main(star.Star):
                 return  # 命令模式开启：只处理命令（活动记录不受影响）
             if not self._is_sender_allowed(event):
                 return
-            text = (event.message_str or "").strip()
-            images = await self._extract_event_images(event)
-            if not text and not images:
-                return
-            if text.startswith("/"):
+            raw_text = (event.message_str or "").strip()
+            if raw_text.startswith("/"):
                 return  # 跳过命令本身（命令走 on_xtc_command）
-            if text and self._is_astrbot_command(event, text):
+            if raw_text and self._is_astrbot_command(event, raw_text):
                 # AstrBot 唤醒阶段已把 "/help" 之类剥成 "help"（上面的 "/" 前缀因此
                 # 拦不住），这里按 AstrBot 的真实语义识别命令，别把命令当聊天转发。
                 return
-            if text and self._looks_like_cmd(text):
+            if raw_text and self._looks_like_cmd(raw_text):
                 return  # @机器人/无斜杠形式的命令文本（如"小天才 命令模式"）不转发
+            text = self._extract_event_text(event)
+            images = await self._extract_event_images(event)
+            if not text and not images:
+                return
             sender_name = event.get_sender_name() or str(event.get_sender_id())
             now = datetime.now().strftime("%m-%d %H:%M")
             message = f"[{now}] [{sender_name}] {text}" if text else ""
@@ -409,6 +417,115 @@ class Main(star.Star):
             await self._forward_to_python(payload)
         except Exception as e:  # noqa: BLE001
             self._lg().exception(f"[xtc_qq_bridge] 全量转发异常: {e}")
+
+    def _filter_special_enabled(self) -> bool:
+        """是否启用 QQ 特殊消息过滤（默认 True）。"""
+        val = self.config.get("filter_special_messages", True)
+        if isinstance(val, str):
+            return val.strip().lower() not in ("0", "false", "no", "off")
+        return bool(val)
+
+    @staticmethod
+    def _format_at(qq: str, name: str = "") -> str:
+        """格式化 @ 提及：@all -> @全体成员，其余优先 @昵称，退回 @QQ号。"""
+        q = str(qq or "").strip()
+        n = str(name or "").strip().lstrip("@")
+        if q.lower() == "all":
+            return "@全体成员"
+        if n:
+            return f"@{n}"
+        if q:
+            return f"@{q}"
+        return ""
+
+    @classmethod
+    def _clean_special_text(cls, text: str) -> str:
+        """文本层兜底过滤：保留纯文字与 @ 提及，剔除其余 CQ 码与扁平化 JSON/XML 卡片。"""
+        import html
+        import re
+
+        if not text or not isinstance(text, str):
+            return ""
+        body = text
+        if "[CQ:" in body:
+            def _replace_cq(m: re.Match) -> str:
+                ctype = m.group(1).lower()
+                params = m.group(2) or ""
+                if ctype != "at":
+                    return ""
+                qm = re.search(r"(?:^|,)qq=([^,\]]+)", params)
+                nm = re.search(r"(?:^|,)name=([^,\]]+)", params)
+                qq = html.unescape(qm.group(1).strip()) if qm else ""
+                name = html.unescape(nm.group(1).strip()) if nm else ""
+                return cls._format_at(qq, name)
+
+            body = re.sub(r"\[CQ:([a-zA-Z0-9_-]+)(?:,([^\]]*))?\]", _replace_cq, body)
+
+        body = body.strip()
+        if not body:
+            return ""
+        low = body.lower()
+        if low.startswith("<?xml") or (
+                low.startswith("<msg") and ("</msg>" in low or "serviceid=" in low or "brief=" in low)):
+            return ""
+        if body.startswith("{") and body.endswith("}") and len(body) >= 16:
+            try:
+                obj = json.loads(body)
+            except Exception:  # noqa: BLE001
+                obj = None
+            if (isinstance(obj, dict) and isinstance(obj.get("app"), str)
+                    and obj.get("app", "").strip()
+                    and any(k in obj for k in ("meta", "ver", "prompt", "view", "config"))):
+                return ""
+        return body
+
+    def _extract_event_text(self, event: AstrMessageEvent) -> str:
+        """从 AstrBot 事件提取过滤后的纯文本（含 @ 提及）。
+
+        开启 `filter_special_messages` 时，仅从消息链提取 Plain / At / AtAll 组件，
+        剔除语音/视频/文件/卡片/合并转发/小黄脸/引用等特殊组件，并对文本做 CQ/卡片兜底。
+        """
+        raw_str = (event.message_str or "").strip()
+        if not self._filter_special_enabled():
+            return raw_str
+        msg_obj = getattr(event, "message_obj", None)
+        chain = getattr(msg_obj, "message", None) if msg_obj is not None else None
+        if isinstance(chain, (list, tuple)) and len(chain) > 0:
+            parts: list[str] = []
+            for comp in chain:
+                cname = type(comp).__name__.lower()
+                if isinstance(comp, dict):
+                    ctype = str(comp.get("type") or "").lower()
+                    cd = comp.get("data") if isinstance(comp.get("data"), dict) else comp
+                    if ctype in ("plain", "text"):
+                        t = str(cd.get("text") or "")
+                        if t:
+                            parts.append(t)
+                    elif ctype == "at":
+                        at_txt = self._format_at(cd.get("qq") or "", cd.get("name") or "")
+                        if at_txt:
+                            parts.append(at_txt)
+                    elif ctype == "atall":
+                        parts.append("@全体成员")
+                else:
+                    ctype = str(getattr(comp, "type", "") or "").lower()
+                    if cname == "plain" or ctype in ("plain", "text"):
+                        t = str(getattr(comp, "text", "") or "")
+                        if t:
+                            parts.append(t)
+                    elif cname == "atall" or ctype == "atall":
+                        parts.append("@全体成员")
+                    elif cname == "at" or ctype == "at":
+                        qq = (getattr(comp, "qq", None)
+                              or getattr(comp, "target", None)
+                              or getattr(comp, "uid", None) or "")
+                        name = (getattr(comp, "name", None)
+                                or getattr(comp, "nickname", None) or "")
+                        at_txt = self._format_at(str(qq), str(name))
+                        if at_txt:
+                            parts.append(at_txt)
+            return self._clean_special_text("".join(parts))
+        return self._clean_special_text(raw_str)
 
     async def _extract_event_images(self, event: AstrMessageEvent,
                                     max_images: int = 5) -> list[dict]:

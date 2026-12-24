@@ -53,5 +53,10 @@
     "type": "string",
     "default": "",
     "description": "AI 对话使用的 AstrBot 人格（填人格名称或 ID）；留空使用 AstrBot 当前默认人格"
+  },
+  "filter_special_messages": {
+    "type": "bool",
+    "default": true,
+    "description": "过滤 QQ 除纯文字/图片/@ 提及外的特殊消息（语音/视频/文件/卡片/合并转发/小黄脸/引用等）"
   }
 }

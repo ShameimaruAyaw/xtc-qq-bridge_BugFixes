@@ -308,6 +308,7 @@ webhook:
   token: "change-me-webhook-token"               # 需与插件配置的 python_callback_token 一致
   allow_from: []                                 # 允许触发 /小天才 的私聊 QQ 号
   allow_groups: []                               # 允许触发 /小天才 的群号
+  filter_special_messages: true                  # 过滤 QQ 除纯文字/图片/@ 外的特殊消息（语音/视频/文件/卡片/合并转发/小黄脸/引用等）
 
 # ---------------------------------------------------------------------
 #  表情与图片转发（仅 小天才 → QQ 单向）
